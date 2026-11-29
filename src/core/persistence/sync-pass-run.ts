@@ -31,7 +31,7 @@ import { OPEN_AT_STAMP_CAP, passFingerprint, readPassRow, SYNC_ORIGIN_DELETED_OP
   type PassKind, type PassOutcome, type SyncSelection } from './sync-pass-row.ts';
 import { readSyncAdmission, type SyncAdmission } from './sync-admission.ts';
 import { faultPoint } from './fault-points.ts';
-import { passFoldBase, passIdleProbe, readShadowLevel, workingIdleChange, type PassLevelCache, type ShadowLevel, type ShadowPath } from './sync-pass.ts';
+import { passFoldBase, passIdleProbe, readLevelHead, readShadowLevel, workingFileStat, workingIdleChange, type PassLevelCache, type ShadowLevel, type ShadowPath } from './sync-pass.ts';
 import { ownWritebackCommit, type PassFold } from './sync-pass-fold.ts';
 import { openPassRequests, settleCarried } from './sync-pass-carried.ts';
 import { loopYield } from './sync-yield.ts';
@@ -68,6 +68,7 @@ import { unbornHead } from '../hardened-git.ts';
 import { SIZE_STATE_SAMPLE, type SyncSizeStates } from '../page-embedding-budget.ts';
 import { massReconcileAllowed } from '../sync-reconcile.ts';
 import { keepDbHeadroom } from '../repair/keep-db-policy.ts';
+import { removalPendingChanged } from './sync-removal-pending.ts';
 
 /** Rounds a pass runs before it stops `not_converged` (design §3.1). */
 export const PASS_MAX_ROUNDS = 4;
@@ -464,8 +465,10 @@ async function pinPass(engine: BrainEngine, input: SyncPassInput, lease: NonNull
   const { heldDeletions, levelReuse } = await readPassSwitches(engine, sourceId);
   // GST-2201: `sync_deleted_restore` marks the classifier that imports a file restored over its sync-made tombstone, so the first
   // pass after the upgrade reads the whole level once and brings back pages an older pass left deleted beside their file.
+  // LC-1: `restored_file_hold` does the same for the classifier that holds a restored file: a stamp from before it carries no
+  // `removal_pending`, so its idle check would never see a file restored after its delete settled.
   const selectionFp = digest({ ...selection, ...(metafilePages === 'off' ? {} : { metafile_pages: metafilePages }), ...(heldDeletions ? { apply_held_deletions: true } : {}), ...(strict ? { canonical: 'git' } : {}),
-    sync_deleted_restore: 1 }), parserFp = parserFingerprint();
+    sync_deleted_restore: 1, restored_file_hold: 1 }), parserFp = parserFingerprint();
   const obligations: ManagedSyncPassValue['obligations'] = prior ? structuredClone(prior.value.obligations)
     : { baseline_commit: context.source.last_commit, mismatch: {}, not_converged_streak: 0, faults: {} };
   obligations.mismatch ??= {}; obligations.faults ??= {}; obligations.not_converged_streak ??= 0;
@@ -496,8 +499,10 @@ async function pinPass(engine: BrainEngine, input: SyncPassInput, lease: NonNull
   const driftMoved = (await movedDriftHolds(engine, sourceId, holds)).size > 0;
   // Working mode (design §2.2): the stat cache this process kept from the round its last stamp used; a cold process has none.
   const cacheKey = passFingerprint(sourceId, incarnation);
-  const kindStarted = Date.now();
-  const working = mode === 'working' && converged ? await workingIdleChange(context, recallWorkingStatCache(cacheKey)) : { changed: mode === 'working', cache: null };
+  const kindStarted = performance.now();
+  // LC-1: committed mode re-stats the paths the stamp settled on a delete's uncommitted removal (sync-removal-pending.ts).
+  const working = mode === 'working' && converged ? await workingIdleChange(context, recallWorkingStatCache(cacheKey))
+    : { changed: mode === 'working' || removalPendingChanged(converged?.removal_pending, path => workingFileStat(context.gitRoot, path)), cache: null };
   // A configured stamp writes last_commit = converged.target: a source whose last_commit moved since (a topology re-clone
   // clears it, as an upgrade's catch-up does) has no converged state to be idle against.
   const stamped = converged && (!configured || context.source.last_commit === converged.target) ? converged : null;
@@ -513,7 +518,8 @@ async function pinPass(engine: BrainEngine, input: SyncPassInput, lease: NonNull
   // not idle, unless write capacity still stops them; then the idle tick stays idle instead of re-reading the tree every tick.
   const keepDbOwed = !remote && admission === 'normal' && kindOf.kind === 'idle' && (prior?.value.telemetry.classes?.keep_db_pending?.count ?? 0) > 0
     && !(await keepDbHeadroom(engine));
-  const kind: PassKind = admission === 'classify_only' && kindOf.kind === 'idle' ? 'idle' : (valveOpen || keepDbOwed) && kindOf.kind === 'idle' ? 'full' : kindOf.kind;
+  // GST-3534: a pass that stamped a commit behind HEAD owes the newer commits; the next pass reads in full, never idle, even paused.
+  const kind: PassKind = obligations.stamped_behind ? 'full' : admission === 'classify_only' && kindOf.kind === 'idle' ? 'idle' : (valveOpen || keepDbOwed) && kindOf.kind === 'idle' ? 'full' : kindOf.kind;
   const value: ManagedSyncPassValue = { source_id: sourceId, incarnation, lease_token: lease.token, obligations,
     telemetry: { pass_id: passId, target: head, started_at: startedAt, ended_at: null, kind, round: 0, outcome: 'open', stop_reason: null, candidates: 0, settled: 0, remaining: 0,
       counts: {}, duration_ms: null, timings_ms: {} } };
@@ -560,7 +566,8 @@ async function stampIdlePass(engine: BrainEngine, input: SyncPassInput, lease: N
   // Design §7: an owner approval (--yes) on an idle tick still makes an unknown cost known again.
   if (opts.costApproved && value.obligations.cost?.approved_usd === null) value.obligations.cost = (await passCostDecision(engine, { sourceId, incarnation,
     scope: episode?.full_id ?? passId, priorRow: true, prior: value.obligations.cost, approved: true })).cost;
-  value.telemetry = { ...value.telemetry, outcome: 'up_to_date', ended_at: at, duration_ms: Date.now() - started, timings_ms: { setup: kindStarted - started, kind: Date.now() - kindStarted } };
+  const durationMs = Math.round(performance.now() - started), setupMs = Math.round(kindStarted - started);
+  value.telemetry = { ...value.telemetry, outcome: 'up_to_date', ended_at: at, duration_ms: durationMs, timings_ms: { setup: setupMs, kind: durationMs - setupMs } };
   await engine.transaction(tx => withCoordinatedWrite(tx, [sourceId], async () => {
     assertActive();
     // One round trip: the lease check, the stamp and the row (started at the transaction's clock) are pipelined; a lost
@@ -640,10 +647,10 @@ async function stampUnchangedPass(engine: BrainEngine, input: SyncPassInput, rou
     for (const path of [...level.releasableHolds, ...await settledDeletionHolds(tx, sourceId, level.deletionCandidates)]) await clearGitHold(tx, { sourceId, incarnation, path, observedAt: startedAt });
     await recordPassFenceTrend(tx, { worktreeId: context.binding.worktree_id, sourceId, passId, since: converged?.request_hwm ?? null, prefix: trend });
     const watermark = await readConvergedWatermark(tx, { worktreeId: context.binding.worktree_id, sourceId, incarnation }, null, OPEN_AT_STAMP_CAP, { prior: converged?.writeback });
-    value.obligations.converged = { target: head, at, ...watermark, parser_fp: parserFp, pack, selection_fp: selectionFp,
+    value.obligations.converged = { target: head, at, ...watermark, ...(level.removalPending !== undefined ? { removal_pending: level.removalPending } : {}), parser_fp: parserFp, pack, selection_fp: selectionFp,
       last_full_at: kind === 'full' || !converged ? at : converged.last_full_at, passes_since_full: kind === 'full' || !converged ? 0 : converged.passes_since_full + 1 };
-    Object.assign(value.obligations, { not_converged_streak: 0, mismatch: {}, stuck_since: null });
-    value.telemetry = { ...value.telemetry, outcome: 'up_to_date', ended_at: at, remaining: 0, duration_ms: Date.now() - started, counts: { ...counts, ...passApplyCounts(applied) },
+    Object.assign(value.obligations, { not_converged_streak: 0, mismatch: {}, stuck_since: null, stamped_behind: undefined });
+    value.telemetry = { ...value.telemetry, outcome: 'up_to_date', ended_at: at, remaining: 0, duration_ms: Math.round(performance.now() - started), counts: { ...counts, ...passApplyCounts(applied) },
       classes: applied.classes, ...(applied.summary ? { summary: applied.summary } : {}) };
     await writePassRow(tx, value);
   }, principalAttribution(authority.writer.principal)));
@@ -678,6 +685,39 @@ function addCounts(counts: Record<string, number>, add: Record<string, number | 
   for (const [key, value] of Object.entries(add)) counts[key] = (counts[key] ?? 0) + (value ?? 0);
 }
 
+/** A round's candidates its batches will not carry, settled for the pass: identity holds (and the origin each keeps) and skipped slug collisions. */
+function settleUnbatched(level: ShadowLevel, built: Awaited<ReturnType<typeof batchEntries>>, imports: ShadowPath[], S: Map<string, string>, counts: { collisions: number }): void {
+  const settledKey = (path: string, levelOid: string | null) => `${path}\0${levelOid ?? ''}`;
+  for (const { entry, origin } of built.identity) {
+    S.set(settledKey(entry.path, entry.state.level), 'held');
+    if (origin) S.set(settledKey(origin.path, origin.state.level), 'identity_origin');
+  }
+  for (const entry of [...built.skipped, ...built.collisions.flatMap(c => c.skipped.map(sourcePath => imports.find(i => entryPaths(level, i.path).sourcePath === sourcePath)!))].filter(Boolean)) {
+    S.set(settledKey(entry.path, entry.state.level), 'collision'); counts.collisions++;
+  }
+}
+
+/** Earlier passes' requests that committed since they stopped are this pass's imports (sync-pass-carried.ts): counted, and their pages returned. */
+async function creditCarried(engine: BrainEngine, value: ManagedSyncPassValue, counts: Record<string, number>): Promise<number> {
+  if (!value.obligations.pending_requests?.length) return 0;
+  const carried = await settleCarried(engine, value.obligations.pending_requests);
+  addCounts(counts, carried.counts);
+  if (carried.open.length) value.obligations.pending_requests = carried.open; else delete value.obligations.pending_requests;
+  return carried.counts.added + carried.counts.modified + carried.counts.renamed;
+}
+
+/** Waits (to `budgetMs`) on the open work a round classified, crediting what committed as the pass's own; returns the pages it banked. */
+async function creditInFlight(engine: BrainEngine, level: ShadowLevel, inFlight: ShadowPath[], input: { value: ManagedSyncPassValue; counts: Record<string, number>; budgetMs: number;
+  assertActive: () => void }): Promise<number> {
+  const { value, counts } = input;
+  startPersistenceConsumer(engine, loadConfig() ?? { engine: engine.kind }).wake(true);
+  const credited = await awaitInFlight(engine, level, inFlight, input.budgetMs, input.assertActive, value.obligations.pending_requests);
+  addCounts(counts, { added: credited.added, modified: credited.modified, deleted: credited.deleted, renamed: credited.renamed });
+  const carried = value.obligations.pending_requests?.filter(id => !credited.committed.includes(id));
+  if (carried?.length) value.obligations.pending_requests = carried; else delete value.obligations.pending_requests;
+  return credited.added + credited.modified + credited.renamed;
+}
+
 /**
  * #7149: a requested re-screen is consumed once the pass settled its path (imported, held, or settled at its level), not
  * only by the stamp: a pass that stopped before its stamp (timeout, writer_pending, not_converged) left the whole row
@@ -709,7 +749,7 @@ async function passStampFor(engine: BrainEngine, input: { context: ManagedSyncCo
   const closesEpisode = closure?.closes === true;
   if (closure?.released) counts.episodeReleased = closure.released;
   return { leaseToken: input.leaseToken, incarnation: context.incarnation, configured, stampChunker: configured && (context.source.last_commit === null || (closesEpisode && !!episode?.full_id && closure!.stampChunker)),
-    closesEpisode, retryTaken: [...input.retry], releasedHolds: input.level.releasableHolds, ...(input.level.deletionCandidates.length ? { deletionCandidates: input.level.deletionCandidates } : {}), selectionFp: input.selectionFp, parserFp: input.parserFp, pack: input.pack, full: input.full,
+    closesEpisode, retryTaken: [...input.retry], releasedHolds: input.level.releasableHolds, ...(input.level.deletionCandidates.length ? { deletionCandidates: input.level.deletionCandidates } : {}), ...(input.level.removalPending !== undefined ? { removalPending: input.level.removalPending } : {}), selectionFp: input.selectionFp, parserFp: input.parserFp, pack: input.pack, full: input.full,
     changed: counts.added + counts.modified + counts.deleted + counts.renamed, extract: input.extract, since: input.since, ...(input.rescreen ? { rescreen: true as const } : {}) };
 }
 
@@ -755,8 +795,8 @@ async function pinPassRow(engine: BrainEngine, value: ManagedSyncPassValue, inpu
 
 /**
  * The pass's level cache: its next round at the same commit reuses the tree; it dies with the pass. With `sync.level_reuse` its
- * first round starts from the `I⋈P` of this process's last pass of the source that ended synced (sync-tree-reuse.ts; taken
- * either way, so off drops it), and a synced end keeps its own.
+ * first round starts from the `I⋈P` of this process's last pass of the source that ended synced or resumable (sync-tree-reuse.ts; taken
+ * either way, so off drops it), and a synced or resumable end keeps its own.
  */
 function openPassLevelCache(sourceId: string, incarnation: string, levelReuse: boolean): PassLevelCache {
   const kept = takePassPages<NonNullable<PassLevelCache['pages']>>([sourceId, incarnation]);
@@ -775,10 +815,30 @@ async function envelopeCrossed(engine: BrainEngine, value: ManagedSyncPassValue,
 
 /** #7243: a round's level read, then its `managed_sync.round_level` progress event, so a long round (the legacy sweep, the import walk) says where it stands first. */
 async function readLevelReporting(engine: BrainEngine, levelInput: Parameters<typeof readShadowLevel>[1], round: number, onProgress: SyncOpts['onProgress']): Promise<Awaited<ReturnType<typeof readShadowLevel>>> {
-  const started = Date.now();
+  const started = performance.now();
   const level = await readShadowLevel(engine, levelInput);
-  if (level) onProgress?.({ phase: 'managed_sync.round_level', round: { round, target: level.head, paths: level.paths.length, read_ms: Date.now() - started } });
+  if (level) onProgress?.({ phase: 'managed_sync.round_level', round: { round, target: level.head, paths: level.paths.length, read_ms: Math.round(performance.now() - started), ...(level.confirm?.taken ? { patched: true } : {}) } });
   return level;
+}
+
+/**
+ * GST-3534: a pass's last round, with HEAD moved past `at` (the newest round whose batches all drained, at its commit), first
+ * reads the level at `at` again, after those batches committed. The pass may stamp `at` behind HEAD only when both reads are
+ * committed-mode, that read saw no open write or pending Git effect of the source, and every path of it triages as a stamp at HEAD
+ * takes it (nothing to import or delete, in flight, owed or mismatched); otherwise null, and the round reads HEAD as before.
+ */
+async function confirmBehind(engine: BrainEngine, levelInput: Parameters<typeof readShadowLevel>[1] & { context: ManagedSyncContext }, at: { head: string; mode: ShadowLevel['mode'] },
+  triage: Pick<Parameters<typeof triageRound>[1], 'S' | 'legacyWaived' | 'readmitted' | 'admission' | 'remote'>, round: number): Promise<{ level: ShadowLevel; seen: string } | null> {
+  const { sourceId, context } = levelInput;
+  if (at.mode !== 'committed') return null;
+  const seen = (await readLevelHead(context.gitRoot, sourceId)).head;
+  if (seen === at.head) return null;
+  const level = await readShadowLevel(engine, { ...levelInput, pass: { ...levelInput.pass!, at: at.head } });
+  const left = level?.mode === 'committed' && level.head === at.head && !level.openWrites
+    ? await triageRound(level, { ...triage, S: new Map(triage.S), readmitted: new Set(triage.readmitted), counts: { pausedDeletes: 0 }, consumeRetry: async () => undefined }) : null;
+  const settled = !!left && Object.values(left).every(paths => !paths.length);
+  await faultPoint('sync:confirm_behind', { sourceId, round, settled, ...(level ? { level: { statements: level.statements, confirm: level.confirm ?? null, shadow: level } } : {}) });
+  return settled ? { level: level!, seen } : null;
 }
 
 export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Promise<SyncResult> {
@@ -787,8 +847,9 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
   const lease = currentDrainLease(sourceId);
   if (!lease) throw new Error(`The live sync pass of ${sourceId} runs only under the source's drain lease.`);
   lease.tailClear = false; lease.idleClear = false;
-  const started = Date.now(), startedAt = new Date(started).toISOString();
-  const pinned = await pinPass(engine, input, lease, started);
+  // #10441: durations read the monotonic clock; a wall-clock step during the pass neither adds nor hides time.
+  const started = performance.now(), startedAtMs = Date.now(), startedAt = new Date(startedAtMs).toISOString();
+  const pinned = await pinPass(engine, input, lease, startedAtMs);
   if (pinned.ended) return pinned.ended;
   const { prior, admission, tail, retry, failed, holds, mode, selection, configured, selectionFp, parserFp, obligations, passId, optOutEpisode,
     processingOptions, inherited, pack, converged, cacheKey, working, kind, value, markersOwed, heldDeletions, levelReuse } = pinned;
@@ -823,7 +884,8 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
   const sliceBase = { started: performance.now(), pages: 0, committed: (index: number) => { inBatch = index; beat.tick(() => save('open', null, false, true, true)); } };
   let batchNo = 0, waits = 0, candidatesFirst = 0;
   let lastMismatch: ShadowPath[] = [];
-  let lastLevel: ShadowLevel | null = null;
+  let lastLevel: ShadowLevel | null = null, drained: { head: string; mode: ShadowLevel['mode'] } | null = null;
+  const heads = new Set<string>(), reads = { whole: 0, patched: 0 };
   const rememberLevel = () => { if (lastLevel?.workingCache) rememberWorkingStatCache(cacheKey, lastLevel.workingCache); };
   const applied = newPassApplyState();
   const readmitted = new Set<string>();
@@ -834,15 +896,19 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
   const stampFor = (level: ShadowLevel) => passStampFor(engine, { context, head, slugMode: levelSlugMode, episode, selection, configured, mode, leaseToken: lease.token, retry, level, selectionFp, parserFp,
     pack, full: kind === 'full', counts, extract: !processingOptions.noExtract, since: value.telemetry.started_at, rescreen: legacyWaived.size > 0, closures });
 
+  const levelCache = openPassLevelCache(sourceId, incarnation, levelReuse);
+  /** GST-3534: the last round's `I⋈P` for this process's next pass, kept at a synced end and at a resumable one alike (the next pass proves it `across`). */
+  const keepLevel = () => { if (levelReuse && levelCache.pages) keepPassPages([sourceId, incarnation], { ...levelCache.pages, key: levelCache.pages.acrossKey, across: true }); };
   const save = async (outcome: PassOutcome, stopReason: string | null, pin = false, fenced = true, onlyOpen = false) => {
     await beat.pending; const ended = outcome !== 'open';
+    if (outcome === 'resumable') keepLevel();
     if (ended && outcome !== 'synced') {
       const open = await openPassRequests(engine, { sourceId, passId, carried: value.obligations.pending_requests ?? [] });
       if (open.length) value.obligations.pending_requests = open; else delete value.obligations.pending_requests;
     }
     value.telemetry = { ...value.telemetry, outcome, stop_reason: stopReason, settled: S.size + (yieldSettled || roundSettled + inBatch), counts: { ...counts, ...passApplyCounts(applied) },
       classes: applied.classes, ...(applied.summary ? { summary: applied.summary } : {}),
-      ...(ended ? { ended_at: new Date().toISOString(), duration_ms: Date.now() - started, step: undefined } : {}) };
+      ...(ended ? { ended_at: new Date().toISOString(), duration_ms: Math.round(performance.now() - started), step: undefined } : {}) };
     if (outcome === 'blocked' || stopReason === 'not_converged') value.obligations.stuck_since ??= new Date().toISOString();
     await engine.transaction(async tx => { if (fenced) await assertDrainLease(tx, sourceId); await writePassRow(tx, value, { pin, onlyOpen }); });
   };
@@ -888,15 +954,24 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
     }
     return await consumeRetry(entries.slice(0, drained.managedCursor?.index ?? 0).map(entry => entry.path)).then(() => drained);
   };
-  const levelCache = openPassLevelCache(sourceId, incarnation, levelReuse);
   /** The pass ended on its stamp; a folded one (sync-pass-fold.ts) saves the round's telemetry beside the obligations it wrote. */
   const synced = async (onFold: boolean): Promise<SyncResult> => {
     if (onFold) await save('synced', configured ? null : 'selection_scoped');
     rememberLevel();
-    if (levelReuse && levelCache.pages) keepPassPages([sourceId, incarnation], { ...levelCache.pages, key: levelCache.pages.acrossKey, across: true });
+    keepLevel();
     await clearPassFailures(engine, sourceId, incarnation);
     await finishPassApply(engine, sourceId, applied);
     return result(configured && context.source.last_commit === null ? 'first_sync' : 'synced', configured ? undefined : 'selection_scoped');
+  };
+  /** The pass's stamp at `level`'s commit, drained as an empty batch; GST-3534: `behind`, the HEAD it saw past that commit, rides the stamp. */
+  const stampAt = async (level: ShadowLevel, behind?: string): Promise<SyncResult> => {
+    const stamp = { ...await stampFor(level), ...(behind ? { behind } : {}) };
+    await save('open', null);
+    if (behind) await faultPoint('sync:stamp_behind', { sourceId, round: value.telemetry.round });
+    const stopped = await drain([], stamp);
+    if (stopped) return stop(stopped);
+    value.telemetry = { ...value.telemetry, outcome: 'synced', stop_reason: configured ? null : 'selection_scoped', remaining: 0 };
+    return synced(false);
   };
   const stop = async (drained: SyncResult): Promise<SyncResult> => {
     addCounts(counts, { added: drained.added, modified: drained.modified, deleted: drained.deleted, renamed: drained.renamed, chunks: drained.chunksCreated, waivedImports: drained.waived?.imports,
@@ -944,6 +1019,11 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
       const levelInput = { sourceId, context, workingTree: mode === 'working',
         pass: { noSchemaPack: processingOptions.noSchemaPack, episodeFullId: episode?.full_id ?? null, retryConsumed: round > 1 ? retryConsumed : undefined, exclude: opts.exclude, includeHidden: opts.includeHidden, strategy: opts.strategy, bootstrap: markersOwed(),
           slugMode: value.obligations.slug_mode, cache: levelCache, levelReuse, passId, recorded: applied.recorded, onProgress: () => { value.telemetry.step = { name: 'level_read', at: new Date().toISOString() }; beat.report(); }, assertActive, ...(opts.conversionBinding ? { conversion: opts.conversionBinding } : {}) } };
+      // GST-3534: HEAD moved under the pass; its last round stamps the newest drained round's commit when a read of it now settles (never in a conversion, whose binding must classify the HEAD it flips at).
+      const confirmed = round === PASS_MAX_ROUNDS && drained && !remote && configured && admission !== 'classify_only' && !opts.conversionBinding
+        ? await confirmBehind(engine, levelInput, drained, { S, legacyWaived, readmitted, admission, remote }, round) : null;
+      if (confirmed) { head = value.telemetry.target = confirmed.level.head; levelSlugMode = confirmed.level.slugMode; lastLevel = confirmed.level; return await stampAt(confirmed.level, confirmed.seen); }
+      if (round === PASS_MAX_ROUNDS) drained = null; // read once: a wait on in-flight work repeats the round, not the confirm
       const level = await readLevelReporting(engine, levelInput, round, opts.onProgress).finally(() => { delete value.telemetry.step; });
       await faultPoint('sync:level_read', { sourceId, round, level: level ? { statements: level.statements, confirm: level.confirm ?? null, reused: level.reused ?? 0, shadow: level, input: levelInput } : undefined });
       assertActive();
@@ -951,6 +1031,7 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
       // Each round reads the level at the current HEAD, and its batches freeze that commit (a commit landing mid-pass is
       // imported by the next round, never frozen from an older pin it is not in).
       head = value.telemetry.target = level.head;
+      heads.add(head); reads[level.confirm?.taken ? 'patched' : 'whole']++; value.telemetry.levels = { heads: heads.size, ...reads };
       levelSlugMode = level.slugMode;
       lastLevel = level;
       for (const refusal of level.fileRefusals ?? []) fileRefusals.set(refusal.path, refusal);
@@ -965,13 +1046,7 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
       assertActive();
       if (!remote) value.obligations.deletes_withheld = applied.withheld?.set_hash ?? null;
       const { deletes, imports, inFlight, mismatch, owed } = await triageRound(level, { S, legacyWaived, readmitted, admission, remote, counts, consumeRetry });
-      // Earlier passes' requests that committed since they stopped are this pass's imports (sync-pass-carried.ts).
-      if (value.obligations.pending_requests?.length) {
-        const carried = await settleCarried(engine, value.obligations.pending_requests);
-        addCounts(counts, carried.counts);
-        sliceBase.pages += carried.counts.added + carried.counts.modified + carried.counts.renamed;
-        if (carried.open.length) value.obligations.pending_requests = carried.open; else delete value.obligations.pending_requests;
-      }
+      sliceBase.pages += await creditCarried(engine, value, counts);
       lastMismatch = mismatch;
       const candidates = deletes.length + imports.length;
       if (round === 1) candidatesFirst = candidates + inFlight.length + owed.length;
@@ -980,12 +1055,7 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
       if (admission === 'classify_only') { await save('resumable', 'admission_paused'); return result('partial', 'admission_paused'); }
       if (!candidates && inFlight.length && waits < IN_FLIGHT_WAITS) {
         waits++; round--;
-        startPersistenceConsumer(engine, loadConfig() ?? { engine: engine.kind }).wake(true);
-        const credited = await awaitInFlight(engine, level, inFlight, opts.drainStartedAt ? 30_000 : 5_000, assertActive, value.obligations.pending_requests);
-        Object.assign(counts, { added: counts.added + credited.added, modified: counts.modified + credited.modified, deleted: counts.deleted + credited.deleted, renamed: counts.renamed + credited.renamed });
-        const carried = value.obligations.pending_requests?.filter(id => !credited.committed.includes(id));
-        if (carried?.length) value.obligations.pending_requests = carried; else delete value.obligations.pending_requests;
-        sliceBase.pages += credited.added + credited.modified + credited.renamed;
+        sliceBase.pages += await creditInFlight(engine, level, inFlight, { value, counts, budgetMs: opts.drainStartedAt ? 30_000 : 5_000, assertActive });
         continue;
       }
       if (!candidates && inFlight.length) {
@@ -1013,12 +1083,7 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
         }
         // #6926: a round after a folded stamp that confirmed the level and did nothing more ends on that stamp.
         if (folded?.head === head && level.confirm?.taken && !applied.recorded.size && folded.done === doneKey()) return synced(true);
-        const stamp = await stampFor(level);
-        await save('open', null);
-        const stopped = await drain([], stamp);
-        if (stopped) return stop(stopped);
-        value.telemetry = { ...value.telemetry, outcome: 'synced', stop_reason: configured ? null : 'selection_scoped', remaining: 0 };
-        return synced(false);
+        return await stampAt(level);
       }
       opts.onProgress?.({ phase: 'managed_sync.round_admit', round: { round, target: head, paths: level.paths.length, imports: imports.length, deletes: deletes.length, in_flight: inFlight.length } });
       const built = await batchEntries(engine, level, deletes, imports).catch(async (error: unknown) => {
@@ -1027,14 +1092,8 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
       });
       collisions.push(...built.collisions);
       if (!remote && built.identity.length) await holdPassIdentities(engine, level, { passId, observedAt: startedAt }, applied, built.identity);
-      for (const { entry, origin } of built.identity) {
-        S.set(settledKey(entry.path, entry.state.level), 'held');
-        if (origin) S.set(settledKey(origin.path, origin.state.level), 'identity_origin');
-      }
+      settleUnbatched(level, built, imports, S, counts);
       identityDowngrades.push(...built.downgrades.filter(pair => !identityDowngrades.some(seen => seen.from === pair.from && seen.to === pair.to)));
-      for (const entry of [...built.skipped, ...built.collisions.flatMap(c => c.skipped.map(sourcePath => imports.find(i => entryPaths(level, i.path).sourcePath === sourcePath)!))].filter(Boolean)) {
-        S.set(settledKey(entry.path, entry.state.level), 'collision'); counts.collisions++;
-      }
       if (optOutEpisode && !value.obligations.episode && built.entries.length) value.obligations.episode = episode = optOutEpisode;
       // #6694: the mode this pass publishes pages under is recorded before the first of them, so a pin changed before the stamp refuses there.
       if (level.scope && built.entries.length && !value.obligations.slug_mode) { value.obligations.slug_mode = level.slugMode; await save('open', null); }
@@ -1057,6 +1116,7 @@ export async function runSyncPass(engine: BrainEngine, input: SyncPassInput): Pr
       if (!remote) await sweepLegacy(engine, level, roundInput, applied);
       roundSettled = 0;
       lastMismatch = [];
+      drained = { head, mode: level.mode };
     }
     // Not converged (design §3.1): four rounds, or a settle mismatch or a path this release cannot settle.
     // A path settled in this pass that does not classify settled is a settle mismatch: counted per (path, level) across
