@@ -81,12 +81,12 @@ export async function startRig(opts: RigOptions): Promise<Rig> {
   const applied: Rig['applied'] = [];
   const store: FollowStore = {
     replaceRelationRows: async (_id, relation, _gen, keys) => { applied.push({ relation: String(relation), keys: (keys as unknown[]).length }); return APPLIED; },
-    replaceInterval: async () => APPLIED, relationDigest: async () => ({ rows: 0, digest: '' }), relationEntries: async () => [], allocatorCheck: async () => [],
+    replaceInterval: async () => APPLIED, relationDigest: async () => ({ rows: 0, digest: '' }), relationEntries: async () => [], allocatorCheck: async () => [], holdOwnerOnly: async () => false,
     factFingerprints: async (texts) => texts.map(() => ({ fingerprint: 'a', fingerprint_v1: 'b' })),
     seedPlan: async () => ({ relations: [{ relation: 'config', key: ['key'], removable: true }], carried: [], not_copied: [], gap_columns: [] }) as never,
     ...o.store,
   };
-  const engine = new Proxy({ async connect() {}, async disconnect() {}, storeFor: async () => store, ownerRole: null } as Record<string, unknown>, {
+  const engine = new Proxy({ async connect() {}, async disconnect() {}, storeFor: async () => store, ownerRole: 'owner' } as Record<string, unknown>, {
     get: (target, prop) => (typeof prop === 'string' && prop in rust ? rust[prop] : Reflect.get(target, prop)),
   });
   let childDone: Promise<number> | null = null;
@@ -129,7 +129,9 @@ export async function startRig(opts: RigOptions): Promise<Rig> {
       await childDone;
       return rows();
     },
-    cleanup() { attached.supervisor.stop(); attached.reconciler?.stop(); rmSync(dir, { recursive: true, force: true }); },
+    // A child the supervisor restarted past is still running here (its fake kill() ends nothing): end every child's input, so
+    // none keeps a heartbeat writing follower.json into a later test file's spies.
+    cleanup() { attached.supervisor.stop(); attached.reconciler?.stop(); for (const p of procs) if (!p.stdin.writableEnded) p.stdin.end(); rmSync(dir, { recursive: true, force: true }); },
   };
   return rig;
 }

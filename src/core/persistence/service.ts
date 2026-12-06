@@ -12,6 +12,7 @@ import { RESIDENT_CONSUMER_KINDS, startConsumerHeartbeat, type ConsumerHeartbeat
 import { enginePoolStats } from '../postgres-engine/pool-stats.ts';
 import { claimOwnerKind, isOneShotCommand } from './claim-phase.ts';
 import { noteDirectPoolLease } from '../direct-pool-profile.ts';
+import { autopilotPauseReason } from '../autopilot-paths.ts';
 import { withEngineScope } from '../engine-scope.ts';
 import { preparePageMutation } from './page-prepare.ts';
 import { withChangeReason } from './change-reason.ts';
@@ -150,7 +151,9 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
   const full = () => new PersistenceConsumer(engine, config, preparePersistedMutation,
     { drainNotice: kind === 'serve', oneShot, onSettled: row => { recordSettlement(engine); rememberSettled(engine, row.id); for (const listener of settledWaiters.get(engine)?.get(row.id) ?? []) listener(row); } });
   const service: Service = kind !== 'serve' && RESIDENT_CONSUMER_KINDS.includes(kind) && engine.kind === 'postgres'
-    ? { consumer: new WaiterOnlyConsumer(engine, config, full, { kind, hostId: hostIdFor(engine), pool: () => enginePoolStats(engine) }), stopping: false }
+    ? { consumer: new WaiterOnlyConsumer(engine, config, full, { kind, hostId: hostIdFor(engine), pool: () => enginePoolStats(engine),
+      // GST-4230: the operator's autopilot pause holds the daemon and its workers, so neither takes over the owner's writes.
+      ...(kind === 'autopilot' || kind === 'jobs' ? { held: autopilotPauseReason } : {}) }), stopping: false }
     : (() => { const consumer = full(); return { consumer, stopping: false, heartbeat: startConsumerHeartbeat(engine, consumer.hostId,
         // #6317 (C1): the row's pool numbers come from the vendored driver's own queues (postgres-engine/pool-stats.ts).
         { kind, mode: 'full', report: () => ({ restart_required: consumer.restartRequired(), root_barrier_age_ms: consumer.oldestRootBarrierAgeMs(), pool: enginePoolStats(engine) }) }) }; })();
@@ -185,6 +188,14 @@ export async function stopPersistenceConsumer(engine: BrainEngine): Promise<void
 export function waiterOnlyOwner(engine: BrainEngine): ElectedOwner | null {
   const consumer = services.get(engine)?.consumer;
   return consumer instanceof WaiterOnlyConsumer && consumer.mode === 'waiter_only' ? consumer.electedOwner() : null;
+}
+/** Pause background effects and upkeep on a non-resident consumer during post-import maintenance. */
+export async function withNonResidentEffectsPaused<T>(engine: BrainEngine, fn: () => Promise<T>): Promise<T> {
+  const service = services.get(engine);
+  const kind = claimOwnerKind();
+  if (!service || service.stopping || !(service.consumer instanceof PersistenceConsumer)
+    || kind === 'serve' || RESIDENT_CONSUMER_KINDS.includes(kind)) return fn();
+  return service.consumer.withBackgroundEffectsPaused(fn);
 }
 /** Reset fixtures and drained lifecycle owners may discard a stopped service. */
 export async function disposePersistenceConsumer(engine: BrainEngine): Promise<void> {
@@ -228,7 +239,7 @@ export function assertPersistenceAccepting(engine: BrainEngine): void {
 }
 /** DX-A3: pending heads that need intervention, not more waiting. */
 export const BLOCKED_WRITE_REASONS = ['recovery_required', 'owner_unavailable', 'unexpected_file_bytes', 'unexpected_staging_bytes'] as const;
-const FATAL_READ_REASONS: readonly PgAccessReason[] = ['auth_failed', 'permission_denied', 'tenant_not_found', 'db_missing', 'schema_missing', 'storage_corrupt', 'tls_required_default'];
+const FATAL_READ_REASONS: readonly PgAccessReason[] = ['auth_failed', 'permission_denied', 'tenant_not_found', 'db_missing', 'schema_missing', 'storage_corrupt', 'tls_required_default', 'tls_cert_untrusted', 'tls13_unsupported', 'md5_auth_refused', 'channel_binding_required'];
 /** CEO-A7: the first poll waits this long (at most half the wait) for an in-process handoff, or not at all when this process already settled the request; later polls back off from 50 to 250 ms. */
 export const WRITE_POLL_START_MS = 200;
 export type WriteWait =
@@ -312,7 +323,8 @@ export async function awaitWrite(engine: BrainEngine, row: WriteRequest, config:
     // request when nothing holds it back) and the request this consumer is still executing. A write that cannot move
     // (another owner's lock, a consumer that defers to another process) is left queued under its request id.
     if (opts.signal?.aborted && !service.stopping && !handed) {
-      const left = () => deadline - performance.now();
+      const settleUntil = Math.min(deadline, performance.now() + 1_000);
+      const left = () => settleUntil - performance.now();
       await Promise.race([consumer.tick().catch(() => undefined), new Promise<void>(resolve => setTimeout(resolve, Math.max(0, left())))]);
       while (!handed && consumer.holds(id) && left() > 0) {
         await new Promise<void>(resolve => {
@@ -372,8 +384,8 @@ async function readProgress(engine: BrainEngine, id: string, remaining: number):
   })]).finally(() => { if (timer) clearTimeout(timer); });
 }
 /** Compatibility form of `awaitWrite`: the latest row, terminal or still pending. */
-export async function waitForWrite(engine: BrainEngine, row: WriteRequest, config: GBrainConfig, waitMs = 5000): Promise<WriteRequest> {
-  return (await awaitWrite(engine, row, config, { waitMs })).row;
+export async function waitForWrite(engine: BrainEngine, row: WriteRequest, config: GBrainConfig, waitMs = 5000, signal?: AbortSignal): Promise<WriteRequest> {
+  return (await awaitWrite(engine, row, config, { waitMs, ...(signal ? { signal } : {}) })).row;
 }
 /**
  * #6007: wait for several admitted writes against one deadline. Every row waits at once, so each one's consumer handoff is registered

@@ -675,7 +675,7 @@ async function pullAndResolveHead(
       if (upstream) serr(formatUpstreamNotice(upstream));
       // #6946: an owned clone's own checkout blocks it; name the files and the preview-first repair.
       const block = opts.sourceId ? await urlClonePullBlock(engine, opts.sourceId) : null;
-      if (block) serr(formatUrlClonePullBlock(block));
+      if (block) serr(formatUrlClonePullBlock(block, { human: (await import('../../core/interaction.ts')).isHumanStderr() }));
     } finally {
       shutdown.release();
     }
@@ -960,6 +960,7 @@ async function resolveWorkingTreeScope(
   const metafilePage = metafilePagePredicate(metafilePages,
     firstMetafileHead(diskMetafileHeads(gitContextRoot), gitMetafileHeads(gitContextRoot, commits).read), scopeRel);
   const syncOpts = { strategy: opts.strategy, includeHidden: opts.includeHidden, metafilePage };
+  if (scoped) Object.assign(syncOpts, { scopeRel });
 
   // Filtered working-tree counts. Renames decompose as add(to) + delete(from)
   // — the same decomposition the import path applies — so a rename-only dirty

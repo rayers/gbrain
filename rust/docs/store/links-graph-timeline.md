@@ -4,7 +4,7 @@ Part of the store contract in [rust/README.md](../../README.md) ("The brain stor
 
 Links and timeline entries are typed key-value records with their own index keys. Every write
 changes a record and all of its index keys in one transaction, so a crash keeps all of them or
-none (the simulation below checks this). The new key tags are additive and took no format number; the store is at format 7 now
+none (the simulation below checks this). The new key tags are additive and took no format number; the store is at format 25 now
 ([format.md](format.md)).
 
 | Key | Value | Mirrors |
@@ -85,7 +85,7 @@ Where this engine differs from PGLite:
   for any policy object, with its `floor` as `minTrust`, and the store applies the
   base clauses of `projectionEligibleSql('timeline_entries', 'te', ..)`: every row hangs on its
   depth page (`te.page_id`), so a soft-deleted page, or a page whose frontmatter has a
-  `quarantine` key (any value), reads no rows. The `needs_rederive` clause has no rows here. The
+  `quarantine` key (any value), reads no rows. Direct, depth-page, and event-page `needs_rederive` marks are enforced unconditionally via `generations/needs_rederive.rs` (`timeline_hidden_by_rederive`). The
   filter runs before `limit`. Without a policy a soft-deleted page still reads its rows, as the SQL
   has no `deleted_at` test. A policy `floor` drops a row whose stored tier ranks below it, and
   `suppressFlagged` drops a row at or below `agent_written` with a `flag` write-gate receipt
@@ -97,11 +97,11 @@ Where this engine differs from PGLite:
   serves `getTimeline` only when `ownerOnlyMarkState` says the brain holds no owner-only data, and
   otherwise refuses (named refusal `owner_only_lineage`): the store keeps no timeline-row
   `derivation_inputs` or row marks, so it cannot run `ownerOnlyTimelineAllowedSql`. A mark the seed
-  dropped still turns the held state on (owner_only_marks.rs). On a brain with an owner-only source,
+  dropped still turns the held state on, and the held state stays on once set (owner_only_marks.rs). On a brain with an owner-only source,
   `get_timeline` stays `capability_missing` until the lineage port.
 - Under the lineage form, every page, link, timeline and keyword-count member refuses (named refusal
-  `owner_only_closed`) while `ownerOnlyMarkState` reports a global `unguarded` or `row_security`
-  mark: the SQL then reads every derived row and synthesized concept or question as owner-only,
+  `owner_only_closed`) while `ownerOnlyMarkState` reports a global mark (`unguarded`, `row_security` or any other
+  name; a store seeded by older code reports one until it is reseeded): the SQL then reads every derived row and synthesized concept or question as owner-only,
   which the store does not.
 
 `crates/gbrain-store/tests/graph_parity.rs` replays PGLite's own results for links, the graph

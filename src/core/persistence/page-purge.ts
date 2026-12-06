@@ -66,6 +66,7 @@ import { appendPurgeIntent } from '../belief/purge-mirror.ts';
 import { scrubPurgedSlugs } from '../feedback/store.ts';
 import { scrubPurgedNameStores } from './purge-name-stores.ts';
 import { scrubPurgedSlugStores } from './purge-slug-stores.ts';
+import { scrubCapturedPages } from './capture-scrub.ts';
 import { dropPurgedCandidates, holdOwnedByDeletedPageSql, noteKeptHoldsCte } from '../write-gate-binding.ts';
 import { appendDerivedHidden, bumpPurgeEpoch, derivedBeliefTargets, derivedStreamSlugs, pageLifetimesOf, pagePurgeClaims, redactCarryingFields, redactPurgedKeys, registerLiveCarriers,
   sourceHasBeliefEvents, type LedgerPurgeReport } from '../belief/purge.ts';
@@ -573,15 +574,27 @@ export async function listPagePurges(ctx: OperationContext, p: Record<string, un
     purged_at: new Date(r.purged_at).toISOString() })), next: rows.length ? 'Clear one with gbrain pages unpurge <slug> [--source <id>].' : 'No page purge tombstones.' };
 }
 
-export async function unpurgePage(ctx: OperationContext, p: Record<string, unknown>): Promise<Record<string, unknown>> {
+export interface UnpurgeScope { requestId?: string; contentHashes?: readonly string[] }
+
+export async function unpurgePage(ctx: OperationContext, p: Record<string, unknown>, scope?: UnpurgeScope): Promise<Record<string, unknown>> {
   if (ctx.remote !== false) throw hostOnly('gbrain pages unpurge <slug>');
   const slug = typeof p.slug === 'string' ? p.slug : '';
   if (!slug) throw opError('invalid_params', 'unpurge needs a slug.', 'Pass the slug gbrain pages purges list shows.');
   const sourceId = typeof p.source_id === 'string' ? p.source_id : ctx.sourceId ?? 'default';
+  const scoped = scope !== undefined;
+  const hashes = scope?.contentHashes?.length ? [...scope.contentHashes] : null;
   return ctx.engine.transaction(async tx => {
     await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR UPDATE', [sourceId]);
-    const cleared = await tx.executeRaw<{ request_id: string | null }>('DELETE FROM page_purges WHERE source_id=$1 AND slug=$2 RETURNING request_id::text', [sourceId, slug]);
-    const requests = cleared.map(r => r.request_id).filter((id): id is string => !!id);
+    const cleared = await tx.executeRaw<{ request_id: string | null; by_request: boolean }>(
+      `DELETE FROM page_purges WHERE source_id=$1 AND slug=$2
+        AND (NOT $3::boolean
+          OR ($4::uuid IS NOT NULL AND (request_id=$4::uuid OR request_id IN (SELECT id FROM persistence_requests WHERE source_id=$1 AND request_id=$4::uuid)))
+          OR ($5::text[] IS NOT NULL AND content_hash=ANY($5::text[])))
+      RETURNING request_id::text,
+        ($4::uuid IS NOT NULL AND (request_id=$4::uuid OR request_id IN (SELECT id FROM persistence_requests WHERE source_id=$1 AND request_id=$4::uuid))) AS by_request`,
+      [sourceId, slug, scoped, scope?.requestId ?? null, hashes],
+    );
+    const requests = [...new Set(cleared.filter(r => !scoped || r.by_request).map(r => r.request_id).filter((id): id is string => !!id))];
     const facts = requests.length ? (await tx.executeRaw('DELETE FROM fact_purges WHERE source_id=$1 AND request_id=ANY($2::uuid[]) RETURNING 1', [sourceId, requests])).length : 0;
     const takes = requests.length ? (await tx.executeRaw('DELETE FROM take_purges WHERE source_id=$1 AND request_id=ANY($2::uuid[]) RETURNING 1', [sourceId, requests])).length : 0;
     return { slug, source_id: sourceId, cleared: cleared.length, fact_tombstones_cleared: facts, take_tombstones_cleared: takes,
@@ -613,6 +626,7 @@ export async function deletePageWithSegments(tx: BrainEngine, sourceId: string, 
   const manifest = (await tx.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM page_body_manifest WHERE page_id=$1', [pageId]))[0]?.n ?? 0;
   const stagings = (await tx.executeRaw('DELETE FROM page_body_stagings WHERE source_id=$1 AND (slug=$2 OR page_id=$3) RETURNING 1', [sourceId, slug, pageId])).length;
   await tx.deletePage(slug, { sourceId });
+  await scrubCapturedPages(tx, sourceId, [slug], [pageId]); // the delete's own capture image holds the page body (shadow write capture)
   const texts = shas.length ? (await tx.executeRaw(`DELETE FROM page_segment_texts t WHERE t.source_id=$1 AND t.sha256=ANY(SELECT decode(h,'hex') FROM unnest($2::text[]) AS h)
     AND NOT EXISTS (SELECT 1 FROM page_body_manifest m WHERE m.source_id=t.source_id AND m.sha256=t.sha256) AND NOT ${stagingNeedsTextSql('t')} RETURNING 1`, [sourceId, shas])).length : 0;
   const forms = claimTextForms(claims), carrying: string[] = [];

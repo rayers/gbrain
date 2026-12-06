@@ -9,6 +9,7 @@ import type { OwnerOnlyTriggerState } from './access/owner-only-marks.ts';
 import type { GetVersionsOpts, PageVersionRows } from './page-state/version-types.ts';
 import type { PageSnapshotBatch } from './page-snapshot-batch.ts';
 import type { EntityKeyRow, EntityKeyRowsOpts } from './engine-sql/entity-keys.ts';
+import type { KnownNamesRow, KnownNamesStatementOpts } from './engine-sql/known-names.ts';
 import type { ApplyIdentityDecisionsInput, ApplyIdentityDecisionsResult, IdentityDecisionsRead, IdentityMemberRef } from './engine-sql/identity-decisions.ts';
 import type { LinkReadScope } from './link-validity.ts';
 import type { ChunkWindowRequest, ChunkWindowOpts, ChunkWindowPage } from './search/chunk-windows.ts';
@@ -17,7 +18,7 @@ import type { EmbeddingState, EmbeddingStateCounts, EmbeddingStateRow } from './
 import type { DerivedLinkBatchItem, DerivedLinkOrigin, DerivedLinkReplacementOptions } from './derived-links.ts';
 import type { FindPagesQuery, FoundPages } from './page-find.ts';
 import type { PageCountQuery, PageCounts, TypeGrouper } from './page-counts.ts';
-import type { GeneratedPageRow, PageCollapseFactRow } from './engine-sql/search-reads.ts';
+import type { GeneratedPageRow, PageCollapseFactRow, PageTwinRow } from './engine-sql/search-reads.ts';
 import type { OnboardSignal } from './engine-sql/health.ts';
 import type { EntityTypeFilter } from './schema-pack/entity-types.ts';
 import type { ChunkMove } from './page-state/chunk-moves.ts';
@@ -489,7 +490,7 @@ import type { DecideMembers } from './engine-members/decide.ts';
 import type { JobsMembers } from './engine-members/jobs.ts';
 import type { DoctorMembers } from './engine-members/doctor.ts';
 import type { MentionPassMembers } from './engine-members/mentions.ts';
-import type { ActiveSourceConfigRow, DefaultSourceSplit, LocalPathSourceRow, SourceCheckRow, SourceRoutingRow } from './engine-sql/sources.ts';
+import type { ActiveSourceConfigRow, DefaultSourceSplit, ImportOriginDirRow, LocalPathSourceRow, SlugSampleRow, SourceCheckRow, SourceRoutingRow } from './engine-sql/sources.ts';
 import type { IgnoredLabelPageRow } from './engine-sql/entity-reads.ts';
 import type * as AccessMembersSql from './engine-sql/access-members.ts';
 import type * as ContradictionsCycleSql from './engine-sql/contradictions-cycle.ts';
@@ -1268,6 +1269,8 @@ export interface BrainEngine extends ReadStatementMembers, FactsStatementMembers
   listPages(filters?: PageFilters): Promise<Page[]>;
   /** #7191: live pages whose slug, source path or title matches a find pattern (SQL in engine-sql/page-lookup.ts). */
   findPages(query: FindPagesQuery): Promise<FoundPages>;
+  /** gskills G8 (known_names): each live person-like page in the given sources with its title, frontmatter aliases, X handles and page_aliases, under the caller's read policy; one statement (engine-sql/known-names.ts). */
+  listKnownNames(opts: KnownNamesStatementOpts): Promise<KnownNamesRow[]>;
   /** #7191: live page counts per (source, type), with distinct-slug totals per type group when `groupTypes` is set. */
   countPagesBy(query: PageCountQuery, groupTypes?: TypeGrouper): Promise<PageCounts>;
   /**
@@ -1374,6 +1377,15 @@ export interface BrainEngine extends ReadStatementMembers, FactsStatementMembers
   listLocalPathSources(): Promise<LocalPathSourceRow[]>;
   listSourceRoutingRows(): Promise<SourceRoutingRow[]>;
   countDefaultSourceSplit(): Promise<DefaultSourceSplit>;
+  /**
+   * The duplicate-import check's reads (src/core/duplicate-import-check.ts, SQL in engine-sql/sources.ts): the distinct
+   * (source, origin directory) pairs of live pages imported from a `file://` path into live sources other than
+   * `excludeSourceId`; the first five slugs (with the full count) of one source's live pages imported from any of
+   * `dirUris`; the first five slugs (with the full count) of a source's live pages that an unsynced legacy `default` page repeats by slug and content hash.
+   */
+  listImportOriginDirs(excludeSourceId: string): Promise<ImportOriginDirRow[]>;
+  sampleImportedDirSlugs(sourceId: string, dirUris: string[]): Promise<SlugSampleRow[]>;
+  sampleDefaultHashTwinSlugs(targetSourceId: string): Promise<SlugSampleRow[]>;
   /** One source's id, local_path, raw config and archived flag, or null; `lockSourceRow` reads it FOR UPDATE (engine-sql/sources.ts). */
   readSourceRow(sourceId: string): Promise<SourceCheckRow | null>;
   /** Sets the source's last sync time to now; false for an unknown source, which changes nothing (engine-sql/sources.ts). */
@@ -1387,7 +1399,7 @@ export interface BrainEngine extends ReadStatementMembers, FactsStatementMembers
    * recognize and no visibility key (`ignoredPrivacyLabelSql`), at most `limit` (default 100,000), in no set order.
    */
   readIgnoredPrivacyLabelPages(sourceId: string, scope: { slugs: readonly string[] } | { since: string },
-    opts?: { limit?: number; timeoutMs?: number }): Promise<IgnoredLabelPageRow[]>;
+    opts?: { limit?: number; timeoutMs?: number; honorAliases?: boolean }): Promise<IgnoredLabelPageRow[]>;
   /** The type and frontmatter of the live page at `slug` in the source, or null; `timeoutMs` bounds Postgres (default 1 s). */
   readLivePageFrontmatter(sourceId: string, slug: string, opts?: { timeoutMs?: number }): Promise<IgnoredLabelPageRow | null>;
   /** Whether this connection's role owns the gbrain tables (so it can apply migrations); false only when it provably does not. */
@@ -1455,6 +1467,11 @@ export interface BrainEngine extends ReadStatementMembers, FactsStatementMembers
   listActiveAccessMembers(): Promise<string[]>;
   /** Whether any access member, live or not, carries the labelled-only grant; a failed read throws (engine-sql/write-misc.ts). */
   hasLabelledOnlyMember(): Promise<boolean>;
+  /**
+   * whoami's `shared`: whether an enabled member other than `ownerMemberId`, or a live token or OAuth client bound to
+   * one, exists (engine-sql/write-misc.ts). An empty owner counts every enabled member. Read-only.
+   */
+  hasNonOwnerAccessHolder(ownerMemberId: string): Promise<boolean>;
   /** Every legacy access token (`auth list`), revoked ones too, newest first. */
   listAccessTokens(): Promise<AccessTokenRow[]>;
   /** One resumable op's completed checkpoint keys, deduplicated; `corruptParent` when a legacy array was not an array (op-checkpoint.ts). */
@@ -1563,6 +1580,10 @@ export interface BrainEngine extends ReadStatementMembers, FactsStatementMembers
   aliasCanonicalRefs(refs: Array<{ slug: string; source_id: string }>, policy?: PageReadPolicy): Promise<Array<{ source_id: string; canonical_slug: string }>>;
   /** Collapse facts per existing page id: redirect target, bounded body length and, for `bodyIds`, body md5 and lead. */
   pageCollapseFacts(ids: number[], bodyIds: number[]): Promise<PageCollapseFactRow[]>;
+  /** The live pages at `slug` in non-archived sources (one per source) with their source's freshness, for the twin pick (GST-4957); `excludePrivate` applies the caller's page policy. */
+  readPageTwinCandidates(slug: string, opts?: { sourceIds?: readonly string[]; excludePrivate?: boolean }): Promise<PageTwinRow[]>;
+  /** Source freshness per existing page id (soft-deleted pages included), for collapse's twin pick (GST-4957). */
+  readPageTwinMeta(ids: readonly number[]): Promise<PageTwinRow[]>;
   /** Up to two live slugs in a source that are `word` or end in `/word`. */
   slugsEndingIn(sourceId: string, word: string): Promise<string[]>;
   /** The pages among `ids` gbrain generated (`dream_generated: true` or type `extract_receipt`). */
@@ -3176,17 +3197,17 @@ export interface BrainEngine extends ReadStatementMembers, FactsStatementMembers
    */
   listConfigKeys(prefix: string): Promise<string[]>;
   /**
-   * Read the whole config table in one round trip, as a key -> value map.
+   * Read the settings rows of the config table in one round trip, as a key -> value map.
    *
    * `loadConfigWithEngine()` needs ~44 config keys on every connect. Read one
    * key at a time that is 44 round trips, which costs nothing on PGLite and
    * dominates the wall clock on a hosted Postgres: `gbrain stats` against a
    * Supabase brain spent seconds on reads the server answered in under 3ms
-   * total. The config table is a handful of rows, so fetching all of it is
-   * cheaper than fetching any meaningful subset of it.
+   * total. High-volume conversation archive ledger rows (`transcripts.archive.ledger.*`)
+   * are excluded server-side so megabyte-scale ledger payloads never cross the wire.
    *
-   * Callers that need a single key still use getConfig(). This is for the
-   * bulk-read path only.
+   * Callers that need archive ledger rows or full-table copies use `readArchiveLedger`,
+   * `getConfig`, `listConfigKeys` + `getConfigValues`, or direct SQL.
    */
   getAllConfig(): Promise<Record<string, string>>;
 
@@ -3270,7 +3291,7 @@ export interface BrainEngine extends ReadStatementMembers, FactsStatementMembers
    * Whether a page known by its slug sits under an applied folder rule, a pending or invalid folder prefix, or the
    * database role cannot read the folder access tables. A failed read throws; callers that count it as restricted catch.
    */
-  isFolderRestricted(sourceId: string, slug: string): Promise<boolean>;
+  isFolderRestricted(sourceId: string, slug: string, opts?: { timeoutMs?: number }): Promise<boolean>;
 
   // Migration support
   runMigration(version: number, sql: string): Promise<void>;

@@ -33,6 +33,7 @@ import { readSyncAdmission, type SyncAdmission } from './sync-admission.ts';
 import { faultPoint } from './fault-points.ts';
 import { passFoldBase, passIdleProbe, readLevelHead, readShadowLevel, workingFileStat, workingIdleChange, type PassLevelCache, type ShadowLevel, type ShadowPath } from './sync-pass.ts';
 import { ownWritebackCommit, type PassFold } from './sync-pass-fold.ts';
+import { recordF6SyncCommitted } from '../facts/f6-incremental.ts';
 import { openPassRequests, settleCarried } from './sync-pass-carried.ts';
 import { loopYield } from './sync-yield.ts';
 import { pathBlobHistories, recallWorkingStatCache, rememberWorkingStatCache, SyncTreeReadIncomplete } from './sync-git-stream.ts';
@@ -44,7 +45,8 @@ import { idleClear, readIdleFacts } from './sync-idle-skips.ts';
 import { digest } from './digest.ts';
 import { readSyncTail } from './sync-tail-record.ts';
 import { movedDriftHolds } from './sync-prescreen.ts';
-import { CARRIED_SAMPLE, carriedHolds, clearGitHold, clearGitHoldRetryPaths, holdRescreenDue, readGitHoldRetryPaths, readSyncHoldPolicy, readGitSourceHolds, readSyncImportProvenances, settledDeletionHolds, syncImportParserFor } from './sync-holds.ts';
+import { CARRIED_SAMPLE, carriedHolds, clearGitHold, clearGitHoldRetryPaths, holdRescreenDue, readGitHoldRetryPaths, readSyncHoldPolicy, readGitSourceHolds, readSyncImportProvenances, syncImportParserFor } from './sync-holds.ts';
+import { settledDeletionHolds } from './sync-hold-delete.ts';
 import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
 import { loadConfig } from '../config.ts';
 import { startPersistenceConsumer } from './service.ts';
@@ -376,15 +378,18 @@ async function awaitInFlight(engine: BrainEngine, level: ShadowLevel, inFlight: 
   const credited = { added: 0, modified: 0, deleted: 0, renamed: 0, committed: [] as string[] };
   if (!opened.length) return credited;
   const created = new Set(inFlight.filter(entry => entry.pageId === null).map(entry => entryPaths(level, entry.path).sourcePath));
-  const committed = await engine.executeRaw<{ id: string; kind: string | null; source_path: string | null; renamed: boolean }>(`SELECT id::text AS id, intent->>'kind' AS kind, intent->>'sourcePath' AS source_path,
-    intent ? 'renameFrom' AS renamed FROM persistence_requests WHERE id=ANY($1::uuid[]) AND state='committed'`, [opened]);
+  const committed = await engine.executeRaw<{ id: string; slug: string; page_id: number | null; kind: string | null; source_path: string | null; renamed: boolean; noop: boolean; revision: string | null }>(`SELECT id::text AS id, slug, page_id, intent->>'kind' AS kind, intent->>'sourcePath' AS source_path,
+    intent ? 'renameFrom' AS renamed, COALESCE((outcome->>'noop')::boolean, false) AS noop, outcome->>'revision' AS revision FROM persistence_requests WHERE id=ANY($1::uuid[]) AND state='committed'`, [opened]);
   credited.committed = committed.map(row => row.id);
   for (const row of committed) {
     if (row.kind === 'managed_sync_delete') credited.deleted++;
     else if (row.kind !== 'managed_sync_import') continue;
-    else if (row.renamed) credited.renamed++;
-    else if (row.source_path !== null && created.has(row.source_path)) credited.added++;
-    else credited.modified++;
+    else {
+      if (!row.noop) recordF6SyncCommitted(row.slug, { pageId: row.page_id ?? null, revision: row.revision ?? null });
+      if (row.renamed) credited.renamed++;
+      else if (row.source_path !== null && created.has(row.source_path)) credited.added++;
+      else credited.modified++;
+    }
   }
   return credited;
 }
@@ -644,7 +649,7 @@ async function stampUnchangedPass(engine: BrainEngine, input: SyncPassInput, rou
     await assertDrainLease(tx, sourceId);
     await tx.executeRaw('UPDATE sources SET last_sync_at=now() WHERE id=$1 AND incarnation=$2::uuid', [sourceId, incarnation]);
     // Holds on paths that left the level go with it here too, as a stamp releases them.
-    for (const path of [...level.releasableHolds, ...await settledDeletionHolds(tx, sourceId, level.deletionCandidates)]) await clearGitHold(tx, { sourceId, incarnation, path, observedAt: startedAt });
+    for (const path of [...level.releasableHolds, ...await settledDeletionHolds(tx, sourceId, level.deletionCandidates, { root: level.root, slugMode: level.slugMode })]) await clearGitHold(tx, { sourceId, incarnation, path, observedAt: startedAt });
     await recordPassFenceTrend(tx, { worktreeId: context.binding.worktree_id, sourceId, passId, since: converged?.request_hwm ?? null, prefix: trend });
     const watermark = await readConvergedWatermark(tx, { worktreeId: context.binding.worktree_id, sourceId, incarnation }, null, OPEN_AT_STAMP_CAP, { prior: converged?.writeback });
     value.obligations.converged = { target: head, at, ...watermark, ...(level.removalPending !== undefined ? { removal_pending: level.removalPending } : {}), parser_fp: parserFp, pack, selection_fp: selectionFp,

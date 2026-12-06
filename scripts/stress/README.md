@@ -81,7 +81,12 @@ Every iteration writes an executed-test receipt (`<out>/receipts/<file>--i<n>/`:
 the receipt, its file list and Bun's JUnit report). The first iteration's
 executed tests are the expected set: a later iteration that does not run one
 of them is an unexpected skip and fails. A `postgres-arm` iteration whose fresh
-database served no transaction fails too (the arm never connected). Each
+database served no transaction fails too (the arm never connected), unless
+its test report records every test as skipped and the file's owning job sets
+its `GBRAIN_TEST_REQUIRE_*` variable, runs it through `run-with-receipt.sh`
+and fails that lane on zero executed tests (the Rust addon that job builds,
+say): that file is not stressed. No other skip rule excuses an arm that never
+connected. Each
 iteration has a 15-minute wall cap (`GBRAIN_STRESS_ITERATION_TIMEOUT_MS`).
 Seeds: iteration `n` exports `GBRAIN_TEST_SEED=<base>+n-1`; the base is
 `--seed` or a hash of the commit and file, and `--randomize` passes it to
@@ -104,9 +109,8 @@ shards.
   budget) pack into the fewest shards whose measured estimates stay under 12
   minutes, so the gate finishes about when the other cheap-tier lanes do. A
   file's estimate is its measured stress iteration
-  (`scripts/stress/iteration-weights.json`, mined from stress shard job logs
-  with `bun scripts/stress/gate.ts mine-iterations <log>…`, which merges into
-  the map), else its lane weight, else the lane's p95 (the race hunt uses p75;
+  (restored from CI cache into `.context/shard-weights/stress-iteration-weights.json`
+  and updated on master by `scripts/ci-shard-weights.ts`), else its lane weight, else the lane's p95 (the race hunt uses p75;
   an unmeasured `*.slow.test.ts` file is planned at a fixed 120 s):
   a fresh database per iteration can make a stress iteration slower than the
   file's lane run, and a new file has no history. At p75, a new Postgres-arm

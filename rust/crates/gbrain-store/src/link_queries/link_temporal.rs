@@ -31,7 +31,8 @@ use super::site_reads::kept_inbound_links;
 use super::{InboundCountInput, Pages, QUARANTINE_KEY, origin_links};
 use crate::env::{iso, parse_iso};
 use crate::error::{CONSTRAINT_VIOLATION, INVALID_ARGUMENT, Result, StoreError};
-use crate::facts::{PrivacyPolicy, page_hidden};
+use crate::facts::{OwnerOnlyCache, PrivacyPolicy, page_hidden};
+use crate::generations::needs_rederive::page_marked;
 use crate::kv::{KvRead, KvWrite, scan_prefix};
 use crate::links::{LinkRecord, in_links, out_links, put_link};
 use crate::pages::{PageRecord, all_pages, next_id, read_page, read_page_by_id};
@@ -141,7 +142,7 @@ pub struct RelationshipKey {
 }
 
 impl RelationshipKey {
-    fn new(from: u64, to: u64, link_type: &str) -> Self {
+    pub(crate) fn new(from: u64, to: u64, link_type: &str) -> Self {
         RelationshipKey {
             from_page_id: from,
             to_page_id: to,
@@ -592,12 +593,14 @@ pub struct ReferrerTargetCountRow {
     pub n: u64,
 }
 
-/// `listReferrerTargetSources`: the sources among `sources` holding a live page with this slug.
+/// `listReferrerTargetSources`: the sources among `sources` holding a live page with this slug. `exclude_private`
+/// is the page policy of `excludePrivate` (`privatePagesFilterForCaller`): a page it hides counts as missing.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ReferrerTargetSourcesInput {
     pub slug: String,
     pub sources: Vec<String>,
+    pub exclude_private: Option<PrivacyPolicy>,
 }
 
 /// `countReferrerRows` and `readReferrerRows`: the referrer page (`get_backlinks` group `page`).
@@ -752,6 +755,9 @@ impl ReferrerScope<'_> {
         let Some(target) = live_page(read, source_id, slug)? else {
             return Ok(None);
         };
+        if page_marked(read, target.id)? {
+            return Ok(None);
+        }
         if let Some(policy) = self.exclude_private
             && page_hidden(read, &target, policy)?
         {
@@ -772,6 +778,9 @@ impl ReferrerScope<'_> {
         let mut refs = BTreeSet::new();
         for target in targets {
             for link in in_links(read, *target)? {
+                if link.touches_marked_page(read)? {
+                    continue;
+                }
                 if let Some(policy) = self.exclude_private
                     && !link_origin_shown(pages, &link, policy)?
                 {
@@ -885,6 +894,21 @@ fn decode_all<T: DeserializeOwned>(raw: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<(
     raw.into_iter()
         .map(|(k, v)| Ok((k, serde_json::from_slice(&v)?)))
         .collect()
+}
+
+/// The transitions an origin page may own: those its keyed entries name (`keyed_index.rs`), in key
+/// order, as `scan_tag(read, TRANSITION)` would list them. The caller keeps its own test.
+fn transitions_of_origin(
+    read: &dyn KvRead,
+    page_id: u64,
+) -> Result<Vec<(Vec<u8>, TransitionRecord)>> {
+    let mut raw = Vec::new();
+    for key in crate::keyed_index::transitions_by_origin(read, page_id)? {
+        if let Some(value) = read.get(&key)? {
+            raw.push((key, value));
+        }
+    }
+    decode_all(raw)
 }
 
 fn scan_under<T: DeserializeOwned>(read: &dyn KvRead, prefix: &[u8]) -> Result<Vec<(Vec<u8>, T)>> {
@@ -1032,7 +1056,7 @@ fn check_one_of(field: &str, value: &str, allowed: &[&str]) -> Result<()> {
     }
 }
 
-fn check_no_nul(field: &str, value: &str) -> Result<()> {
+pub(super) fn check_no_nul(field: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
         Err(invalid(format!("{field} must not contain a NUL byte")))
     } else {
@@ -1249,7 +1273,7 @@ fn keys_for_origin(
             keys.insert(RelationshipKey::of_link(&link));
         }
     }
-    for (_, t) in scan_tag::<TransitionRecord>(read, TRANSITION)? {
+    for (_, t) in transitions_of_origin(read, page_id)? {
         if t.origin_page_id == Some(page_id) {
             keys.insert(t.key());
         }
@@ -1272,7 +1296,7 @@ fn keys_for_origin(
 
 /// Inserts a transition unless a row with the same identity exists (`ON CONFLICT DO NOTHING`).
 /// Returns whether it was inserted.
-fn insert_transition(tx: &mut dyn KvWrite, record: TransitionRecord) -> Result<bool> {
+pub(crate) fn insert_transition(tx: &mut dyn KvWrite, record: TransitionRecord) -> Result<bool> {
     let key = record.key();
     if transitions_of(&*tx, &key)?
         .iter()
@@ -1285,6 +1309,30 @@ fn insert_transition(tx: &mut dyn KvWrite, record: TransitionRecord) -> Result<b
     row_key.extend_from_slice(&id.to_be_bytes());
     put_json(tx, &row_key, &TransitionRecord { id, ..record })?;
     Ok(true)
+}
+
+/// The stored key of a transition row: its relationship prefix and its id.
+fn transition_row_key(record: &TransitionRecord) -> Vec<u8> {
+    let mut key = pair_prefix(&record.source_id, TRANSITION, &record.key());
+    key.extend_from_slice(&record.id.to_be_bytes());
+    key
+}
+
+/// Deletes a stored transition row (the twin merge's loser delete, and the first half of its move).
+pub(crate) fn delete_transition(tx: &mut dyn KvWrite, record: &TransitionRecord) -> Result<()> {
+    tx.delete(&transition_row_key(record))
+}
+
+/// Stores a transition row under its (moved) relationship, keeping its id. A row with the same identity
+/// refuses, as the table's unique index does.
+pub(crate) fn put_moved_transition(tx: &mut dyn KvWrite, record: &TransitionRecord) -> Result<()> {
+    if transitions_of(&*tx, &record.key())?
+        .iter()
+        .any(|(_, t)| t.id != record.id && t.same_identity(record))
+    {
+        return Err(crate::links::unique_violation());
+    }
+    put_json(tx, &transition_row_key(record), record)
 }
 
 /// The shadow seed (`seed/state.rs`): stores a `link_relationships` row copied from another engine, with its own
@@ -1383,7 +1431,12 @@ pub(crate) fn remove_transition(
     Ok(true)
 }
 
-fn check_transition(kind: &str, occurred_on: &str, precision: &str, producer: &str) -> Result<()> {
+pub(super) fn check_transition(
+    kind: &str,
+    occurred_on: &str,
+    precision: &str,
+    producer: &str,
+) -> Result<()> {
     check_one_of("kind", kind, &KINDS)?;
     check_date("occurred_on", occurred_on)?;
     check_one_of("date_precision", precision, &PRECISIONS)?;
@@ -1820,7 +1873,7 @@ impl Store {
                 }
             }
             let mut doomed = Vec::new();
-            for (key, t) in scan_tag::<TransitionRecord>(&*tx, TRANSITION)? {
+            for (key, t) in transitions_of_origin(&*tx, page_id)? {
                 if t.origin_page_id == Some(page_id) && input.producers.contains(&t.producer) {
                     doomed.push(key);
                 }
@@ -1875,7 +1928,13 @@ impl Store {
                     live_targets.push(slug.clone());
                 }
             }
-            let keys_after = keys_for_origin(&*tx, page_id, &input.link_types)?;
+            // The keyed lookup of this statement's own new transitions is written when the statement
+            // ends (`keyed_index.rs`), so the rows inserted above are added here; a row it deleted
+            // reads back as gone.
+            let mut keys_after = keys_for_origin(&*tx, page_id, &input.link_types)?;
+            keys_after.extend(inserted.iter().cloned());
+            keys_after.sort();
+            keys_after.dedup();
             Ok(ApplyTemporalResult {
                 inserted,
                 live_targets,
@@ -1983,6 +2042,9 @@ impl Store {
                 continue;
             };
             for link in out_links(read, from.id)? {
+                if link.touches_marked_page(read)? {
+                    continue;
+                }
                 let Some(to) = pages.get(link.to_page_id)?.filter(|p| live(p)) else {
                     continue;
                 };
@@ -2009,7 +2071,11 @@ impl Store {
                         let counts = match t.origin_page_id {
                             None => true,
                             Some(id) => match pages.get(id)? {
-                                Some(o) if live(&o) && o.source_id == from.source_id => {
+                                Some(o)
+                                    if live(&o)
+                                        && o.source_id == from.source_id
+                                        && !page_marked(read, id)? =>
+                                {
                                     match &input.exclude_private {
                                         Some(policy) => !page_hidden(read, &o, policy)?,
                                         None => true,
@@ -2170,6 +2236,9 @@ impl Store {
             let Some(page) = live_page(read, &r.source_id, &r.slug)? else {
                 continue;
             };
+            if page_marked(read, page.id)? {
+                continue;
+            }
             let Some(status) = page.frontmatter.get("status") else {
                 continue;
             };
@@ -2206,12 +2275,17 @@ impl Store {
             let Some(page) = pages.get(*id)? else {
                 continue;
             };
+            if page_marked(read, page.id)? {
+                continue;
+            }
             status.push(IdStatusRow {
                 id: *id,
                 status: status_value(&page),
             });
             for link in out_links(read, *id)? {
-                if link.link_type != "amends" && link.link_type != "supersedes" {
+                if (link.link_type != "amends" && link.link_type != "supersedes")
+                    || link.touches_marked_page(read)?
+                {
                     continue;
                 }
                 let Some(target) = pages.get(link.to_page_id)?.filter(|p| live(p)) else {
@@ -2258,9 +2332,15 @@ impl Store {
             &[("sourceId", source_id), ("slug", slug)],
         )?;
         let read = self.read()?;
-        Ok(read_page(&*read, source_id, slug)?
-            .filter(|page| page.deleted_at_us.is_none())
-            .map(|page| iso(page.effective_date_us.unwrap_or(page.updated_at_us))))
+        let Some(page) = live_page(&*read, source_id, slug)? else {
+            return Ok(None);
+        };
+        if page_marked(&*read, page.id)? {
+            return Ok(None);
+        }
+        Ok(Some(iso(page
+            .effective_date_us
+            .unwrap_or(page.updated_at_us))))
     }
 
     /// `readReferrerPageDetails`: the title, bounded body, date source, trust fields, flag and
@@ -2278,6 +2358,9 @@ impl Store {
             let Some(page) = read_page_by_id(read, id)? else {
                 continue;
             };
+            if page_marked(read, page.id)? {
+                continue;
+            }
             let body = match page.compiled_truth.as_deref() {
                 Some(text) => Some(text.to_string()),
                 None => crate::page_body::truth_lead(read, page.id)?,
@@ -2294,7 +2377,7 @@ impl Store {
                 trust_tier: tier.as_str().to_owned(),
                 write_origin: page.write_origin.clone(),
                 flagged: crate::trust::activation_suppressed(read, "pages", page.id, tier)?,
-                frontmatter: Value::Object(page.frontmatter.clone()),
+                frontmatter: Value::Object((*page.frontmatter).clone()),
                 title: page.title,
             });
         }
@@ -2418,7 +2501,7 @@ impl Store {
     }
 
     /// `listReferrerTargetSources`: each source in `sources` holding a live page with this slug,
-    /// once, in input order.
+    /// once, in input order. With `exclude_private`, a page the policy hides is left out.
     pub fn list_referrer_target_sources(
         &self,
         input: &ReferrerTargetSourcesInput,
@@ -2426,8 +2509,21 @@ impl Store {
         let read = self.read()?;
         let read = &*read;
         let mut out: Vec<String> = Vec::new();
+        // The owner-only sources are read once for the whole lookup.
+        let mut owner_only = OwnerOnlyCache::default();
         for source_id in &input.sources {
-            if !out.contains(source_id) && live_page(read, source_id, &input.slug)?.is_some() {
+            if out.contains(source_id) {
+                continue;
+            }
+            let Some(page) = live_page(read, source_id, &input.slug)? else {
+                continue;
+            };
+            if let Some(policy) = &input.exclude_private
+                && owner_only.page_hidden(read, &page, policy)?
+            {
+                continue;
+            }
+            if !page_marked(read, page.id)? {
                 out.push(source_id.clone());
             }
         }
@@ -2591,7 +2687,9 @@ impl Store {
         let ids: BTreeSet<u64> = input.ids.iter().copied().collect();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(page) = read_page_by_id(read, id)? {
+            if let Some(page) = read_page_by_id(read, id)?
+                && !page_marked(read, page.id)?
+            {
                 out.push(ReferrerRecordPageRow {
                     id: page.id,
                     date_source: date_source(&page),
@@ -2619,7 +2717,7 @@ impl Store {
         let mut pages = Pages::new(read);
         let mut found: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
         for link in in_links(read, page_id)? {
-            if link.link_type != "amends" {
+            if link.link_type != "amends" || link.touches_marked_page(read)? {
                 continue;
             }
             let Some(from) = pages.get(link.from_page_id)?.filter(|p| live(p)) else {

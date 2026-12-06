@@ -51,7 +51,7 @@ const OTHER: FingerprintPair = ['z', 'z'];
 const store = (): FollowStore => ({
   replaceRelationRows: async () => RESULT, replaceInterval: async () => RESULT, relationDigest: async () => ({ rows: 0, digest: '' }),
   relationEntries: async () => [], allocatorCheck: async () => [], factFingerprints: async (texts) => texts.map(() => ({ fingerprint: 'a', fingerprint_v1: 'b' })),
-  seedPlan: async () => ({ relations: [], carried: [], not_copied: [], gap_columns: [] }) as never,
+  seedPlan: async () => ({ relations: [], carried: [], not_copied: [], gap_columns: [] }) as never, holdOwnerOnly: async () => false,
 });
 
 interface Session {
@@ -65,18 +65,23 @@ interface Session {
 }
 function session(dir: string, owner: () => boolean = () => true, st: FollowStore = store()): Session {
   const lines: Array<Record<string, unknown>> = [];
+  type Answer = { ok: boolean; value?: unknown; error?: { code: string } };
+  // Each call's answer settles its own latch the moment the child writes it: no wall-clock deadline, so a slow runner only waits longer.
+  const answers = new Map<unknown, (line: Answer) => void>();
+  const control = (l: string): void => {
+    const line = JSON.parse(l) as Record<string, unknown>;
+    lines.push(line);
+    answers.get(line.id)?.(line as Answer);
+    answers.delete(line.id);
+  };
   // The clock stands still, so after the first write every unforced write is held by the one-second throttle.
-  const child = new FollowChild({ dir, store: async () => st, owner, writeControl: (l) => lines.push(JSON.parse(l)), now: () => 1_000 });
+  const child = new FollowChild({ dir, store: async () => st, owner, writeControl: control, now: () => 1_000 });
   let id = 0;
-  const send = async (method: string, args: Record<string, unknown> = {}) => {
+  const send = (method: string, args: Record<string, unknown> = {}): Promise<Answer> => {
     const n = ++id;
+    const answer = new Promise<Answer>((resolve) => answers.set(n, resolve));
     child.handle({ t: 'rpc', id: n, method, args });
-    for (let i = 0; i < 500; i++) {
-      const line = lines.find((l) => l.id === n);
-      if (line) return line as { ok: boolean; value?: unknown; error?: { code: string } };
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    }
-    throw new Error(`no answer to ${method}`);
+    return answer;
   };
   const ask = async (method: string, args: Record<string, unknown> = {}) => { const r = await send(method, args); await child.close(); return r.value; };
   return { child, send, ask, lines };
@@ -89,12 +94,17 @@ function brain(): string {
   return dir;
 }
 
-/** Criterion 7's verdict on what status reads from follower.json now. */
-function criterion7(dir: string): string {
+/** Criterion 7's row (state and the reason in its detail) on what status reads from follower.json now. */
+function criterion7Row(dir: string): { state: string; detail: string } {
   const s = buildFollowStatus(dir, STATE, new Date(5_000));
   const doc = { fingerprints: s.fingerprints, allocators: s.allocators } as unknown as ShadowStatus;
-  return evaluateReadiness(doc, new Date(5_000)).criteria.find((c) => c.n === 7)!.state;
+  const row = evaluateReadiness(doc, new Date(5_000)).criteria.find((c) => c.n === 7)!;
+  return { state: row.state, detail: row.detail };
 }
+/** Criterion 7's verdict alone. */
+const criterion7 = (dir: string): string => criterion7Row(dir).state;
+/** Criterion 7 passes only over at least one fingerprinted fact row, so every passing baseline checks one that matches. */
+const NOT_RUN = 'no evidence: fingerprints.probe.state is not_run';
 
 const factCheck = (pair: FingerprintPair) => ({ texts: ['a fact'], sql: [pair] });
 const probe = (pair: FingerprintPair) => ({ sql: PROBE_CORPUS.map(() => [...pair]) });
@@ -126,7 +136,8 @@ describe('a fingerprint mismatch is on disk before it is acknowledged', () => {
     await s.ask('watermark', { valid: true, since: 1_500 });
     const real = followStatus.writeFollowerFile;
     const calls: Array<{ durable: boolean }> = [];
-    const spy = spyOn(followStatus, 'writeFollowerFile').mockImplementation((d, f, o) => { calls.push({ durable: o?.durable === true }); real(d, f, o); });
+    // Only this brain's writes: another file's leftover follow child writing its own follower.json is not this check's write.
+    const spy = spyOn(followStatus, 'writeFollowerFile').mockImplementation((d, f, o) => { if (d === dir) calls.push({ durable: o?.durable === true }); real(d, f, o); });
     try {
       expect((await s.send('factCheck', factCheck(OTHER))).ok).toBe(true);
       expect(calls).toEqual([{ durable: true }]);
@@ -138,14 +149,34 @@ describe('a fingerprint mismatch is on disk before it is acknowledged', () => {
   });
 });
 
+describe('a fact check whose durable record is refused', () => {
+  test('still takes coverage away: the live watermark is invalid, and a restore from before the failure cannot give it back', async () => {
+    const dir = brain();
+    const s = session(dir);
+    await s.ask('watermark', { valid: true, since: 1_500 });
+    const spy = spyOn(followStatus, 'writeFollowerFile').mockImplementation(() => { throw Object.assign(new Error('no space'), { code: 'ENOSPC' }); });
+    try {
+      const refused = await s.send('factCheck', factCheck(SAME));
+      expect(refused.ok).toBe(false);
+      expect(refused.error?.code).toBe('fingerprint_unrecorded');
+      // Read through the request channel with no close in between: a close would write the file and change what is on disk.
+      expect((await s.send('state')).value).toMatchObject({ valid: false, invalidated_reason: 'fact_fingerprint_failed' });
+      // The clock stands at 1_000: a pass that started before the failure cannot settle it, one that started after can.
+      expect((await s.send('watermark', { since: 900 })).value).toMatchObject({ valid: false });
+      expect((await s.send('state')).value).toMatchObject({ valid: false });
+    } finally { spy.mockRestore(); }
+  });
+});
+
 describe('a client promoted to store owner', () => {
-  /** An owner that verified the allocators and passed the probe, and a client started then (its copy says the same). */
+  /** An owner that verified the allocators, passed the probe and fingerprinted one matching fact row, and a client started then (its copy says the same). */
   async function ownerAndClient(): Promise<{ dir: string; a: Session; b: Session; promote: () => void }> {
     const dir = brain();
     const a = session(dir);
     await a.ask('watermark', { valid: true, since: 1_500 });
     await a.ask('allocatorCheck', { primaryMax: {} });
     await a.ask('probe', probe(SAME));
+    await a.ask('factCheck', factCheck(SAME));
     expect(criterion7(dir)).toBe('pass');
     let promoted = false;
     const b = session(dir, () => promoted);
@@ -161,12 +192,12 @@ describe('a client promoted to store owner', () => {
     // The owner's process is gone; the client becomes the owner and writes follower.json for the first time.
     promote();
     b.child.tick();
-    expect(readFollowerFile(dir)!.fingerprints).toMatchObject({ checked_rows: 1, mismatches: 1 });
+    expect(readFollowerFile(dir)!.fingerprints).toMatchObject({ checked_rows: 2, mismatches: 1 });
     expect(readFollowerFile(dir)!.probe.state).toBe('fail');
-    expect(criterion7(dir)).toBe('fail');
+    expect(criterion7Row(dir)).toEqual({ state: 'fail', detail: 'the fingerprint probe failed (collation or server semantics differ); 1 fingerprint mismatches' });
     // Its own next check adds to the last owner's totals.
     await b.ask('factCheck', factCheck(OTHER));
-    expect(readFollowerFile(dir)!.fingerprints).toMatchObject({ checked_rows: 2, mismatches: 2 });
+    expect(readFollowerFile(dir)!.fingerprints).toMatchObject({ checked_rows: 3, mismatches: 2 });
   });
 
   for (const [what, spoil] of [
@@ -185,7 +216,8 @@ describe('a client promoted to store owner', () => {
       expect(disk.allocators.verified).toBe(false);
       expect(disk.watermark.valid).toBe(false);
       expect(disk.watermark.invalidated_reason).toBe('promoted_evidence_unreadable');
-      expect(criterion7(dir)).not.toBe('pass');
+      // Not a pass because the probe starts over, not only because no fact row is counted.
+      expect(criterion7Row(dir)).toEqual({ state: 'missing', detail: NOT_RUN });
     });
   }
 
@@ -200,7 +232,7 @@ describe('a client promoted to store owner', () => {
       expect(disk.probe.state).toBe('not_run');
       expect(disk.allocators.verified).toBe(false);
       expect(disk.watermark.valid).toBe(false);
-      expect(criterion7(dir)).not.toBe('pass');
+      expect(criterion7Row(dir)).toEqual({ state: 'missing', detail: NOT_RUN });
     }
   });
 });
@@ -301,11 +333,12 @@ describe('a failed probe, a reset probe and every fact check are on disk before 
     await a.ask('watermark', { valid: true, since: 1_500 });
     await a.ask('allocatorCheck', { primaryMax: {} });
     await a.ask('probe', probe(SAME));
+    await a.ask('factCheck', factCheck(SAME));
     expect(criterion7(dir)).toBe('pass');
     expect((await a.send('probe', probe(OTHER))).ok).toBe(true);
     // Killed here: no tick, no close.
     expect(readFollowerFile(dir)!.probe.state).toBe('fail');
-    expect(criterion7(dir)).toBe('fail');
+    expect(criterion7Row(dir)).toEqual({ state: 'fail', detail: 'the fingerprint probe failed (collation or server semantics differ)' });
   });
 
   test('a failed probe and a probe reset are written durably, and a failed write refuses them', async () => {
@@ -379,8 +412,9 @@ describe('once follower.json holds a mismatch or a failed probe, no later write 
 
 describe('a dirty pass for facts that fails is retried by itself', () => {
   const NO_READS = { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => undefined };
-  const waitUntil = async (done: () => boolean, ms: number): Promise<void> => {
-    for (const until = Date.now() + ms; !done() && Date.now() < until;) await new Promise((resolve) => setTimeout(resolve, 5));
+  /** Waits for the retry with no wall-clock deadline of its own: the test's timeout bounds it, so a slow runner only waits longer. */
+  const waitUntil = async (done: () => boolean): Promise<void> => {
+    while (!done()) await new Promise((resolve) => setTimeout(resolve, 5));
   };
 
   test('a pass that fails before its fact check (the state call) queues the relations again and retries them', async () => {
@@ -394,7 +428,7 @@ describe('a dirty pass for facts that fails is retried by itself', () => {
     try {
       const pass = await r.run('dirty', ['facts']);
       expect(pass.error).toContain('store_busy');
-      await waitUntil(() => states >= 2, 2_000);
+      await waitUntil(() => states >= 2);
       expect(states).toBeGreaterThanOrEqual(2);
     } finally { r.stop(); await r.idle(2_000); }
   });
@@ -415,7 +449,7 @@ describe('a dirty pass for facts that fails is retried by itself', () => {
     try {
       const pass = await r.run('dirty', ['facts']);
       expect(pass.error).toBe('probe:probe_refused');
-      await waitUntil(() => probes >= 2, 2_000);
+      await waitUntil(() => probes >= 2);
       expect(probes).toBeGreaterThanOrEqual(2);
     } finally { r.stop(); await r.idle(2_000); }
   });
@@ -450,12 +484,13 @@ describe('a failed allocator check is on disk before it is acknowledged', () => 
     await a.ask('watermark', { valid: true, since: 1_500 });
     await a.ask('allocatorCheck', { primaryMax: {} });
     await a.ask('probe', probe(SAME));
+    await a.ask('factCheck', factCheck(SAME));
     expect(criterion7(dir)).toBe('pass');
     fail();
     expect((await a.send('allocatorCheck', { primaryMax: {} })).ok).toBe(true);
     // Killed here: no tick, no close.
     expect(readFollowerFile(dir)!.allocators.verified).toBe(false);
-    expect(criterion7(dir)).not.toBe('pass');
+    expect(criterion7Row(dir)).toEqual({ state: 'fail', detail: 'allocator verification has not passed' });
   });
 
   test('a failed allocator check is written durably, a failed write refuses it, and later writes stay durable', async () => {
@@ -529,7 +564,7 @@ describe('a client promoted to store owner holds a full obligation, as a new own
   });
 
   /** An owner whose valid coverage is on disk, and a client started then whose store never opens (it is opening when killed). */
-  async function promotedWhileOpening(evidence = false): Promise<{ dir: string; child: FollowChild; promote: () => void }> {
+  async function promotedWhileOpening(evidence = false, row = true): Promise<{ dir: string; child: FollowChild; promote: () => void }> {
     const dir = brain();
     const a = session(dir);
     await a.ask('watermark', { valid: true, since: 1_500 });
@@ -537,7 +572,12 @@ describe('a client promoted to store owner holds a full obligation, as a new own
     if (evidence) {
       await a.ask('allocatorCheck', { primaryMax: {} });
       await a.ask('probe', probe(SAME));
-      expect(criterion7(dir)).toBe('pass');
+      if (row) {
+        await a.ask('factCheck', factCheck(SAME));
+        expect(criterion7(dir)).toBe('pass');
+      } else {
+        expect(criterion7Row(dir)).toEqual({ state: 'missing', detail: 'no evidence: zero fact rows were fingerprinted this epoch' });
+      }
     }
     let promoted = false;
     const child = new FollowChild({ dir, store: () => new Promise<FollowStore | null>(() => {}), owner: () => promoted, writeControl: () => {}, now: () => 1_000 });
@@ -549,7 +589,7 @@ describe('a client promoted to store owner holds a full obligation, as a new own
     const { dir, child, promote } = await promotedWhileOpening();
     const real = followStatus.writeFollowerFile;
     const calls: boolean[] = [];
-    const spy = spyOn(followStatus, 'writeFollowerFile').mockImplementation((d, f, o) => { calls.push(o?.durable === true); real(d, f, o); });
+    const spy = spyOn(followStatus, 'writeFollowerFile').mockImplementation((d, f, o) => { if (d === dir) calls.push(o?.durable === true); real(d, f, o); });
     try {
       promote();
       child.handle({ t: 'rpc', id: 1, method: 'factCheck', args: factCheck(SAME) });
@@ -562,7 +602,9 @@ describe('a client promoted to store owner holds a full obligation, as a new own
   });
 
   test('a fact write that promotes it still reaches disk with its count and lag sample: killed right after, criterion 7 does not pass', async () => {
-    const { dir, child, promote } = await promotedWhileOpening(true);
+    // No fact row fingerprinted before: a matching row would carry checked_rows 1 across the promotion and rightly
+    // let criterion 7 pass, so the write's own count is what this checks, by the reason criterion 7 gives.
+    const { dir, child, promote } = await promotedWhileOpening(true, false);
     promote();
     // The fact write is what makes it the owner: the promotion's own write goes out first, then this event's.
     child.handle({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'facts', committed_at: 900 } as never);
@@ -572,7 +614,7 @@ describe('a client promoted to store owner holds a full obligation, as a new own
     expect(disk.fingerprints).toMatchObject({ checked_rows: 0, mismatches: 0, relation_level_fact_writes: 1 });
     expect(disk.pending_lag).toEqual({ facts: { first: 900, n: 1 } });
     expect(disk.watermark).toMatchObject({ valid: false, invalidated_reason: 'owner_promoted' });
-    expect(criterion7(dir)).not.toBe('pass');
+    expect(criterion7Row(dir)).toEqual({ state: 'missing', detail: 'no evidence: 1 fact writes this epoch were rechecked table-level and no fact row was fingerprinted' });
   });
 
   test('when that write fails it never reports valid, and every later write is durable and unthrottled until one lands', async () => {

@@ -1,7 +1,7 @@
 /** Test harness for the shadow follow producer: a wrapped engine whose invalidation batches land in an array. */
 import type { BrainEngine } from '../../src/core/engine.ts';
 import { newMirrorCounters } from '../../src/shadow/mirror.ts';
-import type { InvalidationBatch } from '../../src/shadow/invalidations.ts';
+import { mergeItems, nextSeq, type Invalidation, type InvalidationBatch, type InvalidationSink } from '../../src/shadow/invalidations.ts';
 import { wrapShadowEngine, type ShadowSink } from '../../src/shadow/wrapper.ts';
 import { createWriteSampler } from '../../src/shadow/write-capture.ts';
 import { WRITE_MAP } from '../../src/shadow/write-map.ts';
@@ -10,18 +10,49 @@ import { withStoredSlug } from '../../src/core/utils.ts';
 export interface FollowHarness<E extends BrainEngine> {
   engine: E;
   batches: InvalidationBatch[];
-  /** The pre-read queries the producer ran on the primary (internal engine SQL is not counted). */
+  /** The page-id reads the producer ran on the primary (internal engine SQL is not counted). */
   rawCalls: string[];
   setShadowActive(on: boolean): void;
 }
 
-const PRE_READ_MARK = '/* shadow-follow pre-read */';
+const PRE_READ_MARK = '/* shadow-follow page-id read */';
 const restorers: Array<() => void> = [];
 /** Undoes every probe the harness installed; call from beforeEach. */
 export function restoreFollowProbes(): void { for (const undo of restorers.splice(0).reverse()) undo(); }
 
-/** Wraps `primary` with follow on. `failRawWith` makes every pre-read query throw. */
-export function followHarness<E extends BrainEngine>(primary: E, opts: { failRawWith?: Error; publish?: (batch: InvalidationBatch) => void; /** Sent in place of every pre-read query (a statement that fails on the database after a while). */ preReadSql?: string } = {}): FollowHarness<E> {
+/**
+ * A sink that publishes to `publish` and takes seats like the follower (`pend`): a write that reads page ids after its call publishes once that read is done,
+ * after its caller already has the result. `settled()` resolves once every seat taken so far is filled. A seat filled with nothing publishes nothing.
+ */
+export function pendingSink(publish: (batch: InvalidationBatch) => void): InvalidationSink & { settled(): Promise<void> } {
+  const open = new Set<Promise<void>>();
+  return {
+    publish,
+    pend: () => {
+      let done!: () => void;
+      const seat = new Promise<void>((resolve) => { done = resolve; });
+      open.add(seat);
+      const seq = nextSeq();
+      let filled = false;
+      return (items: readonly Invalidation[], committedAt: number) => {
+        if (filled) return;
+        filled = true;
+        open.delete(seat);
+        done();
+        if (items.length) publish({ seq, committed_at: committedAt, items: mergeItems(items) });
+      };
+    },
+    async settled() { while (open.size) await Promise.all([...open]); },
+  };
+}
+
+const isThenable = (value: unknown): value is Promise<unknown> => !!value && typeof (value as { then?: unknown }).then === 'function';
+
+/**
+ * Wraps `primary` with follow on. `failRawWith` makes every page-id read throw. The returned engine resolves (or rejects) a call only once every write it
+ * sent has published (`pendingSink`), so a test reads the batches right after it awaits the call.
+ */
+export function followHarness<E extends BrainEngine>(primary: E, opts: { failRawWith?: Error; publish?: (batch: InvalidationBatch) => void; /** Sent in place of every page-id read (a statement that fails on the database after a while). */ preReadSql?: string } = {}): FollowHarness<E> {
   const batches: InvalidationBatch[] = [];
   const rawCalls: string[] = [];
   let active = true;
@@ -36,9 +67,17 @@ export function followHarness<E extends BrainEngine>(primary: E, opts: { failRaw
   };
   restorers.push(() => { (primary as { executeRaw: unknown }).executeRaw = original; });
   const sink: ShadowSink = { counters: newMirrorCounters(), offer: () => {}, active: () => active };
-  const engine = wrapShadowEngine(primary, sink, {
-    sampleRate: 0,
-    follow: { sink: { publish: opts.publish ?? ((batch) => { batches.push(batch); }) } },
+  const follow = pendingSink(opts.publish ?? ((batch) => { batches.push(batch); }));
+  const wrapped = wrapShadowEngine(primary, sink, { sampleRate: 0, follow: { sink: follow } });
+  const engine = new Proxy(wrapped, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        const out = value.apply(target, args);
+        return isThenable(out) ? out.then(async (r) => { await follow.settled(); return r; }, async (e) => { await follow.settled(); throw e; }) : out;
+      };
+    },
   });
   return { engine, batches, rawCalls, setShadowActive: (on) => { active = on; } };
 }
@@ -112,7 +151,7 @@ export async function busyPreReadIsRelationLevel(primary: BrainEngine): Promise<
   await h.engine.transaction(async (tx) => {
     await Promise.all([
       tx.transaction(async (nested) => { await new Promise((r) => setTimeout(r, 30)); await nested.addTag('people/busy', 'nested'); }),
-      tx.deletePage('people/busy-gone'), // outside a transaction a delete pre-reads the rows it removes; inside one it does not
+      tx.deletePage('people/busy-gone'), // inside a transaction a delete reads nothing and is relation-level
     ]);
   });
   const ms = Date.now() - t0;
@@ -391,46 +430,60 @@ export async function pgliteTemplateWriteIsSeen(primary: BrainEngine): Promise<v
 }
 
 /**
- * A nested transaction that waits for a later call of its enclosing transaction, while an outer write waits for the nested one: the committed result is
- * the one the same calls give with shadow off. Two cases: the nested transaction waits for a later outer read and then rolls back (the driver runs the
- * outer delete inside the nested savepoint, so the rollback undoes it), and it waits for a later outer write (that write must not overtake the earlier one).
+ * A nested transaction that is still open while its enclosing transaction sends an outer write and then waits on a later outer call: the committed
+ * result is the one the same calls give with shadow off. The engine holds the outer calls until the nested transaction ends (page-state/transactions.ts),
+ * so the nested transaction ends on its own (a timer), never by waiting for an outer call: that pattern hangs and is unsupported. Two cases: the nested
+ * transaction rolls back (the outer delete must survive it) and it commits while a later outer write follows the delete (it must not overtake it).
  */
-export async function nestedThatWaitsForALaterCallMatchesShadowOff(primary: BrainEngine): Promise<void> {
+export async function nestedBesideHeldOuterCallsMatchesShadowOff(primary: BrainEngine): Promise<void> {
   const rolledBack = async (eng: BrainEngine) => {
     await primary.setConfig('test.follow.trapped', 'present');
     let opened!: () => void; const nestedOpen = new Promise<void>((r) => { opened = r; });
-    let flush!: () => void; const flushed = new Promise<void>((r) => { flush = r; });
     await eng.transaction(async (tx) => {
-      const nested = tx.transaction(async (inner) => { await inner.executeRaw('SELECT 1'); opened(); await flushed; throw new Error('nested rollback'); })
+      const nested = tx.transaction(async (inner) => { await inner.executeRaw('SELECT 1'); opened(); await new Promise((r) => setTimeout(r, 50)); throw new Error('nested rollback'); })
         .catch((e: Error) => { if (e.message !== 'nested rollback') throw e; });
       await nestedOpen;
       const write = tx.unsetConfig('test.follow.trapped');
-      await tx.executeRaw('SELECT 1'); // a later outer call the nested transaction waits for
-      flush();
+      await tx.executeRaw('SELECT 1'); // a later outer call, held until the nested transaction has rolled back
       await write;
       await nested;
     });
     return (await primary.getConfig('test.follow.trapped')) ?? 'none';
   };
+  // The same delete sent on the transaction's driver handle (shadow mode wraps that handle's queries itself).
+  const driverDelete = async (eng: BrainEngine) => {
+    await primary.setConfig('test.follow.driver', 'present');
+    let opened!: () => void; const nestedOpen = new Promise<void>((r) => { opened = r; });
+    await eng.transaction(async (tx) => {
+      const nested = tx.transaction(async (inner) => { await inner.executeRaw('SELECT 1'); opened(); await new Promise((r) => setTimeout(r, 50)); throw new Error('nested rollback'); })
+        .catch((e: Error) => { if (e.message !== 'nested rollback') throw e; });
+      await nestedOpen;
+      const handle = tx as unknown as { sql?: { unsafe(text: string, params: unknown[]): Promise<unknown> }; db?: { query(text: string, params: unknown[]): Promise<unknown> } };
+      const text = "DELETE FROM config WHERE key = $1";
+      const write = handle.sql ? handle.sql.unsafe(text, ['test.follow.driver']) : handle.db!.query(text, ['test.follow.driver']);
+      await write;
+      await nested;
+    });
+    return (await primary.getConfig('test.follow.driver')) ?? 'none';
+  };
   const overtaken = async (eng: BrainEngine) => {
     await primary.setConfig('test.follow.order', 'original');
     let opened!: () => void; const nestedOpen = new Promise<void>((r) => { opened = r; });
-    let release!: () => void; const latch = new Promise<void>((r) => { release = r; });
     await eng.transaction(async (tx) => {
-      const nested = tx.transaction(async (inner) => { await inner.executeRaw('SELECT 1'); opened(); await latch; });
+      const nested = tx.transaction(async (inner) => { await inner.executeRaw('SELECT 1'); opened(); await new Promise((r) => setTimeout(r, 50)); });
       await nestedOpen;
       const unset = tx.unsetConfig('test.follow.order');
-      await tx.setConfig('test.follow.order', 'replacement'); // a later outer write the nested transaction waits for
-      release();
+      await tx.setConfig('test.follow.order', 'replacement'); // a later outer write, held with the unset until the nested transaction ends
       await Promise.all([nested, unset]);
     });
     return (await primary.getConfig('test.follow.order')) ?? 'none';
   };
   const wrong: string[] = [];
-  for (const [name, run] of [['a nested rollback after a later outer read', rolledBack], ['a later outer write', overtaken]] as const) {
+  for (const [name, run, expected] of [['a nested rollback beside an outer delete', rolledBack, 'none'], ['a nested rollback beside a driver-handle delete', driverDelete, 'none'], ['a later outer write', overtaken, 'replacement']] as const) {
     const off = await run(primary);
     const on = await run(followHarness(primary).engine);
     if (on !== off) wrong.push(`${name}: '${on}' with shadow on, '${off}' with shadow off`);
+    else if (off !== expected) wrong.push(`${name}: '${off}' committed with shadow on and off, expected '${expected}'`);
   }
   if (wrong.length) throw new Error(`shadow mode changed what a transaction committed: ${wrong.join('; ')}`);
 }

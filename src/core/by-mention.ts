@@ -41,6 +41,7 @@ import { isGenericEntityToken } from './entity-name-quality.ts';
 import { ALWAYS_LINKABLE_TYPES, canonicalTypeOf, linkableTypesFor, loadSourcePack, readMentionPolicy, type MentionPolicy, type PackTypes } from './mentions/policy.ts';
 import { siblingVerdict, type SiblingCandidate } from './mentions/siblings.ts';
 import { isShortCode } from './mentions/short-codes.ts';
+import { HANDLE_FRONTMATTER_KEYS } from './mentions/handle-keys.ts';
 import { bodyBlocks } from './page-body/segment-blocks.ts';
 import { OperationError } from './ops/contract.ts';
 import { retiredPageSql } from './entities/resolve.ts';
@@ -114,8 +115,7 @@ export interface GazetteerEntry {
   atOnly?: true;
 }
 
-/** Frontmatter keys that hold a person's X handle. */
-export const HANDLE_FRONTMATTER_KEYS = ['x_handle', 'twitter', 'twitter_handle', 'x'] as const;
+export { HANDLE_FRONTMATTER_KEYS };
 
 const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
 /** Values people write in a handle field when they do not know the handle. */
@@ -194,6 +194,10 @@ export interface Mention {
   name: string;
   /** Character offset in the ORIGINAL (un-stripped) body where the mention starts. */
   offset: number;
+  /** Matched surface span length in the body (may differ from canonical title on aliases). */
+  matchLength?: number;
+  /** Matched surface text in the body (preserves alias wording). */
+  matchedText?: string;
 }
 
 /** A name the gazetteer dropped, with the reason (read by `extract mentions --explain`). */
@@ -1045,10 +1049,13 @@ export function findMentionedEntities(
       i += matchedTokens;
       continue;
     }
+    const tail = tokens[i + matchedTokens - 1]!;
+    const matchLength = tail.offset + tail.length - head.offset;
+    const matchedText = stripped.slice(head.offset, head.offset + matchLength);
     for (const e of group) {
       const key = `${e.source_id}\0${e.slug}`;
       if (seenTargets.has(key)) continue;
-      out.push({ slug: e.slug, source_id: e.source_id, name: e.title, offset: head.offset });
+      out.push({ slug: e.slug, source_id: e.source_id, name: e.title, offset: head.offset, matchLength, matchedText });
       seenTargets.add(key);
     }
     i += matchedTokens;
